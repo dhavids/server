@@ -160,19 +160,23 @@ reload_sshd() {
     fi
 }
 
+# True if something answers with an SSH banner on the tailnet IP and port.
+sshd_answers() {
+    timeout 5 bash -c "exec 3<>/dev/tcp/$TS_IP/$1 && head -c 7 <&3" 2> /dev/null \
+        | grep -q "^SSH-"
+}
+
 # Prints the ssh line(s) to reach this box over the tailnet, by MagicDNS
-# name and by IP: port 22 for Tailscale SSH, each sshd port otherwise.
+# name and by IP, for each port given (one per line).
 print_connect() {
-    local ports="22" port flag user="${ADMIN_USER:-<user>}"
-    if [[ "$PUBKEY_ONLY" == "1" ]]; then
-        ports="$(sshd_value port)"
-    fi
+    local port flag user="${ADMIN_USER:-<user>}"
     while IFS= read -r port; do
+        [[ -z "$port" ]] && continue
         flag=""
         [[ "$port" != "22" ]] && flag="-p $port "
         [[ -n "$TS_NAME" ]] && print_info "Connect: ssh ${flag}${user}@${TS_NAME}"
         print_info "Connect: ssh ${flag}${user}@${TS_IP}"
-    done <<< "$ports"
+    done <<< "$1"
 }
 
 
@@ -220,8 +224,16 @@ step_check() {
             print_info "tailscale-ssh: off — would run 'tailscale set --ssh'"
             CHANGES="1"
         fi
-        if [[ -n "$SSHD_CONF" ]]; then
-            print_info "sshd: left as is (public/LAN SSH unchanged)"
+        if [[ -z "$SSHD_CONF" ]]; then
+            print_info "sshd: not installed"
+            return
+        fi
+        local auth="password login on"
+        password_login_on || auth="key-only"
+        print_info "sshd: left as is — port(s) $(sshd_value port | paste -sd, -), $auth"
+        if ! listen_reachable; then
+            print_info "sshd: bound to $(sshd_value listenaddress | paste -sd' ' -) only"
+            print_info "sshd: not on the tailnet IP (--pub_key_only adds it)"
         fi
         return
     fi
@@ -397,27 +409,35 @@ step_firewall() {
 }
 
 step_verify() {
-    if [[ "$PUBKEY_ONLY" != "1" ]]; then
-        if tailscale_ssh_on; then
-            print_info "verify: Tailscale SSH is on"
-        else
-            print_warn "verify: Tailscale SSH is off"
-        fi
+    local port ports=""
+    if [[ "$PUBKEY_ONLY" != "1" ]] && tailscale_ssh_on; then
+        print_info "verify: Tailscale SSH is on"
         print_hint "Logins need an 'ssh' rule in the tailnet policy covering this box"
-        print_connect
+        print_connect "22"
+        return
+    fi
+    if [[ "$PUBKEY_ONLY" != "1" ]]; then
+        print_warn "verify: Tailscale SSH is off — checking sshd on the tailnet instead"
+    fi
+    if [[ -z "$SSHD_CONF" ]]; then
+        print_warn "verify: sshd not installed — SSH is not reachable over the tailnet"
         return
     fi
 
-    local port
     while IFS= read -r port; do
-        if timeout 5 bash -c "exec 3<>/dev/tcp/$TS_IP/$port && head -c 7 <&3" \
-            2> /dev/null | grep -q "^SSH-"; then
+        if sshd_answers "$port"; then
             print_info "verify: sshd answers on $TS_IP:$port"
+            ports+="$port"$'\n'
         else
             print_warn "verify: no SSH banner on $TS_IP:$port"
         fi
     done <<< "$(sshd_value port)"
-    print_connect
+    if [[ -z "$ports" ]]; then
+        print_warn "verify: SSH is not reachable over the tailnet"
+        return
+    fi
+    password_login_on && print_warn "verify: sshd still allows password login"
+    print_connect "$ports"
 }
 
 
@@ -446,12 +466,16 @@ require_root || { usage; exit 1; }
 detect
 step_check
 if [[ "$CHECK_ONLY" == "1" ]]; then
-    if [[ "$CHANGES" == "0" ]]; then
-        print_info "No change needed — SSH is already reachable over the tailnet"
-    else
-        print_info "Changes needed — re-run without --check, then connect with:"
+    if [[ "$CHANGES" == "1" ]]; then
+        print_info "Changes needed — re-run without --check"
+        exit 0
     fi
-    print_connect
+    print_info "No change needed — SSH is already reachable over the tailnet"
+    if [[ "$PUBKEY_ONLY" == "1" ]]; then
+        print_connect "$(sshd_value port)"
+    else
+        print_connect "22"
+    fi
     exit 0
 fi
 
