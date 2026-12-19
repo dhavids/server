@@ -10,7 +10,9 @@ auto-update, installs and starts OpenSSH Server, authorizes one key (-PublicKey,
 or picked from github.com/<user>.keys), turns password login off once -User has
 a key, allows SSH in from the tailnet, and checks sshd answers on the tailnet IP.
 
-When this run installs OpenSSH Server, SSH is reachable from the tailnet only:
+Installing OpenSSH Server needs a restart, so a fresh machine takes two runs:
+setup stops after the install; after the restart, the same command configures.
+When this script installs OpenSSH Server, SSH is reachable from the tailnet only:
 the general firewall rule Windows creates with it is disabled (-KeepPublic
 keeps it). On a machine that already had SSH it only adds access: the existing
 OpenSSH firewall rule is left open unless -TailnetOnly is given. Run from an
@@ -39,7 +41,7 @@ On a machine that already had SSH, also disable the default OpenSSH firewall
 rule, so SSH is reachable from the tailnet only. Fresh installs do this anyway.
 
 .PARAMETER KeepPublic
-When this run installs OpenSSH Server, keep the general firewall rule Windows
+When this script installs OpenSSH Server, keep the general firewall rule Windows
 creates with it, so SSH stays reachable from outside the tailnet too.
 
 .PARAMETER Check
@@ -93,6 +95,7 @@ $SshdConfig = "$env:ProgramData\ssh\sshd_config"
 $AdminKeys = "$env:ProgramData\ssh\administrators_authorized_keys"
 $DefaultFwRule = "OpenSSH-Server-In-TCP"
 $TsFwRule = "OpenSSH-Tailscale-In-TCP"
+$FreshMark = "$env:ProgramData\tailscale-ssh-fresh"
 $KeyTypePattern = '^(ssh-(ed25519|rsa)|ecdsa-sha2-nistp\d+|sk-\S+@openssh\.com)$'
 $TailnetRanges = @("100.64.0.0/10", "fd7a:115c:a1e0::/48")
 
@@ -100,7 +103,7 @@ $KeyLine = ""
 $TsIp = ""
 $TsName = ""
 $Changes = $false
-$FreshSshd = $false
+$FreshSshd = Test-Path $FreshMark
 $Started = $false
 
 
@@ -114,14 +117,15 @@ Always first:
 
 Then (read-only) report what the steps below would change.
 
-  sshd       Install OpenSSH Server unless present; start it automatically.
+  sshd       Install OpenSSH Server unless present, then stop for the restart it
+             needs (run again after it); start it automatically.
   keys       Only with -PublicKey or -GitHubUser: add that key (or the one
              -KeyId picks) to -User's authorized keys file
              (administrators_authorized_keys for admins).
   auth       Only if password login is on: confirm -User has a key, then put
              'PasswordAuthentication no' first in sshd_config, restart sshd.
   firewall   Allow sshd's port in from tailnet addresses. Also disable the
-             default OpenSSH rule when this run installed sshd (unless
+             default OpenSSH rule when this script installed sshd (unless
              -KeepPublic), or with -TailnetOnly.
   verify     Check sshd answers on the tailnet IP and print how to connect.
 "@
@@ -320,6 +324,14 @@ function Get-GitHubKey {
     return $picked[0].Trim()
 }
 
+# Ends setup: OpenSSH finishes installing only after a restart.
+function Exit-ForRestart {
+    New-Item -ItemType File -Force -Path $FreshMark | Out-Null
+    Write-Info "sshd: OpenSSH Server is installed but needs a restart to finish"
+    Write-Info "Setup done: restart Windows, then run the same command to configure"
+    exit 0
+}
+
 function Get-SshdExe {
     $svc = Get-CimInstance Win32_Service -Filter "Name='sshd'"
     return $svc.PathName.Trim('"')
@@ -445,7 +457,10 @@ function Invoke-StepCheck {
     }
     $default = Get-NetFirewallRule -Name $DefaultFwRule -ErrorAction SilentlyContinue
     if ($default -and $default.Enabled -eq "True") {
-        if ($TailnetOnly) {
+        if ($FreshSshd -and -not $KeepPublic) {
+            Write-Info "firewall: would disable $DefaultFwRule (added by setup)"
+            $script:Changes = $true
+        } elseif ($TailnetOnly) {
             Write-Info "firewall: would disable $DefaultFwRule (-TailnetOnly)"
             $script:Changes = $true
         } else {
@@ -457,18 +472,33 @@ function Invoke-StepCheck {
 function Invoke-StepSshd {
     $svc = Get-Service sshd -ErrorAction SilentlyContinue
     if (-not $svc) {
+        $cap = Get-WindowsCapability -Online -Name "OpenSSH.Server*" |
+            Select-Object -First 1
+        if (-not $cap) { Stop-Script "sshd: OpenSSH.Server capability not offered here" }
+        if ($cap.State -eq "InstallPending") { Exit-ForRestart }
         $reach = "tailnet only"
         if ($KeepPublic) { $reach = "tailnet and any network (-KeepPublic)" }
         if (-not (Confirm-Change "Install OpenSSH Server? Reachable from: $reach")) {
             Stop-Script "sshd: skipped - the later steps need it"
         }
-        $cap = Get-WindowsCapability -Online -Name "OpenSSH.Server*" |
-            Select-Object -First 1
-        if (-not $cap) { Stop-Script "sshd: OpenSSH.Server capability not offered here" }
         Write-Info "sshd: installing $($cap.Name) (can take a few minutes)"
-        Add-WindowsCapability -Online -Name $cap.Name | Out-Null
-        $svc = Get-Service sshd
+        $result = Add-WindowsCapability -Online -Name $cap.Name
+        # The service can take a moment to register after the install returns
+        for ($i = 0; $i -lt 15 -and -not $svc; $i++) {
+            Start-Sleep -Seconds 2
+            $svc = Get-Service sshd -ErrorAction SilentlyContinue
+        }
+        if (-not $svc) {
+            $state = (Get-WindowsCapability -Online -Name $cap.Name).State
+            if ($result.RestartNeeded -or $state -eq "InstallPending") { Exit-ForRestart }
+            New-Item -ItemType File -Force -Path $FreshMark | Out-Null
+            Write-Hint ("Add 'OpenSSH Server' in Settings > System > Optional " +
+                "features, then run the same command again")
+            Stop-Script "sshd: no sshd service after the install (state: $state)"
+        }
         $script:FreshSshd = $true
+    } elseif ($FreshSshd) {
+        Write-Info "sshd: installed by setup, configuring"
     } else {
         Write-Info "sshd: already installed"
     }
@@ -554,9 +584,10 @@ function Invoke-StepFirewall {
         Write-Info "firewall: SSH allowed in on port $port from the tailnet"
     }
 
+    Remove-Item $FreshMark -ErrorAction SilentlyContinue
     $default = Get-NetFirewallRule -Name $DefaultFwRule -ErrorAction SilentlyContinue
     if (-not $default -or $default.Enabled -ne "True") { return }
-    # This run opened that rule by installing sshd, so there is nothing to keep
+    # This script opened that rule by installing sshd, so there is nothing to keep
     if ($FreshSshd -and -not $KeepPublic) {
         Disable-NetFirewallRule -Name $DefaultFwRule
         Write-Info "firewall: $DefaultFwRule (added by the OpenSSH install) disabled"

@@ -57,6 +57,21 @@ its type, `SHA256:` fingerprint and comment are shown before you confirm.
 Compare the fingerprint with `ssh-keygen -lf ~/.ssh/id_ed25519.pub` on
 the machine that will connect.
 
+**It takes two runs, with a restart in between**, because Windows only
+finishes installing OpenSSH Server after a restart. Use the same command
+both times:
+
+1. **Setup** installs Tailscale, joins the tailnet (open the login URL it
+   prints) and installs OpenSSH Server. It then stops with
+   `Setup done: restart Windows, then run the same command to configure`.
+2. **Restart Windows.** Tailscale starts again by itself.
+3. **Configure:** open an elevated PowerShell, `cd` back to
+   `server\utils\ps` and run the same command. It starts sshd, adds your
+   key, turns password login off, opens SSH to the tailnet only, and
+   ends by printing the `ssh` command to use from your other machines.
+
+If OpenSSH Server was already installed, one run does everything.
+
 ```powershell
 # Report only: what is in place and what would change
 powershell -ExecutionPolicy Bypass -File tailscale-ssh.ps1 -Check
@@ -69,7 +84,8 @@ powershell -ExecutionPolicy Bypass -File tailscale-ssh.ps1 -PublicKey .\id_ed255
 powershell -ExecutionPolicy Bypass -File tailscale-ssh.ps1 -PublicKey "ssh-ed25519 AAAA... me@laptop"
 ```
 
-It ends by printing the `ssh` command to use from your other machines.
+Before the configure run turns password login off, check from another
+machine that the key logs you in (`ssh <you>@<this-pc>`).
 
 This is the Windows equivalent of `utils/sh/tailscale-ssh.sh
 --pub_key_only`. On Linux the default needs no key at all: Tailscale SSH
@@ -89,7 +105,7 @@ Options (`-Help` for the full text, `-ListSteps` for the steps):
 | `-Yes` | Don't prompt before changes |
 | `-Only`, `-Skip`, `-Start` | Run some steps only, e.g. `-Only verify` |
 
-### Good to know
+### Notes
 
 - **Admin keys live elsewhere.** For an account in the Administrators
   group, sshd ignores `~\.ssh\authorized_keys` and reads
@@ -103,12 +119,12 @@ Options (`-Help` for the full text, `-ListSteps` for the steps):
   open SSH sessions, so run it from the console or RDP.
 - **Firewall.** Installing OpenSSH makes Windows open port 22 on every
   network (rule `OpenSSH-Server-In-TCP`). The script always adds its own
-  rule for tailnet addresses. When this run is the one that installed
-  OpenSSH, it then disables Windows' rule, so SSH works over the tailnet
+  rule for tailnet addresses. When the script installed OpenSSH (setup
+  leaves a marker, `C:\ProgramData\tailscale-ssh-fresh`, so configure
+  knows), it then disables Windows' rule, so SSH works over the tailnet
   only (`-KeepPublic` keeps it). On a machine that already had SSH it
   leaves that rule alone unless you pass `-TailnetOnly`, so an existing
-  route keeps working. If a run stopped right after installing OpenSSH,
-  re-run with `-TailnetOnly` to close it. Check it with
+  route keeps working. Check it with
   `Get-NetFirewallRule -Name OpenSSH-Server-In-TCP`.
 - **First login as another account.** `-User` must have logged in to
   Windows once, so its profile folder exists.
