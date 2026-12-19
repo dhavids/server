@@ -160,12 +160,6 @@ reload_sshd() {
     fi
 }
 
-# True if something answers with an SSH banner on the tailnet IP and port.
-sshd_answers() {
-    timeout 5 bash -c "exec 3<>/dev/tcp/$TS_IP/$1 && head -c 7 <&3" 2> /dev/null \
-        | grep -q "^SSH-"
-}
-
 # Prints the ssh line(s) to reach this box over the tailnet, by MagicDNS
 # name and by IP, for each port given (one per line).
 print_connect() {
@@ -424,8 +418,10 @@ step_verify() {
         return
     fi
 
+    # Each sshd port counts only if it answers with an SSH banner.
     while IFS= read -r port; do
-        if sshd_answers "$port"; then
+        if timeout 5 bash -c "exec 3<>/dev/tcp/$TS_IP/$port && head -c 7 <&3" \
+            2> /dev/null | grep -q "^SSH-"; then
             print_info "verify: sshd answers on $TS_IP:$port"
             ports+="$port"$'\n'
         else

@@ -74,7 +74,7 @@ USAGE
 list_steps() {
     cat << 'STEPS'
 Steps (run in this order by default):
-  install-req   Call utils/sh/install-req.sh for docker
+  install-req   Call utils/sh/install-req.sh for docker (and the docker group)
   tailscale-up  Install Tailscale, join the tailnet (tailscale up)
   init-schema   Generate initdb/01-schema.sql from the guacamole image,
                 if not already present

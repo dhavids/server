@@ -135,18 +135,7 @@ step_create_user() {
 
     # No password is ever set for $ADMIN_USER (key-only account), so sudo
     # needs NOPASSWD or it has nothing to prompt for.
-    local sudoers_tmp
-    sudoers_tmp="$(mktemp)"
-    echo "$ADMIN_USER ALL=(ALL) NOPASSWD:ALL" > "$sudoers_tmp"
-    if visudo -cf "$sudoers_tmp" &> /dev/null; then
-        install -m 0440 -o root -g root "$sudoers_tmp" "/etc/sudoers.d/$ADMIN_USER"
-        print_info "Passwordless sudo configured for $ADMIN_USER"
-    else
-        print_error "Generated sudoers drop-in failed validation, not installed"
-        rm -f "$sudoers_tmp"
-        exit 1
-    fi
-    rm -f "$sudoers_tmp"
+    bash "$SERVER_ROOT/utils/sh/install-req.sh" --user "$ADMIN_USER" sudo-nopasswd
 
     local ssh_dir="/home/$ADMIN_USER/.ssh"
     mkdir -p "$ssh_dir"
