@@ -1,6 +1,6 @@
 #!/bin/bash
 # Run on the VPS (as tunnel), invoked remotely by guac/add-host.sh on the
-# Pi. Provisions one restricted account per RDP host: a forced reverse-only
+# guac-host. Provisions one restricted account per RDP host: a forced reverse-only
 # SSH account whose key is good for nothing but binding its own assigned
 # port on this VPS's Tailscale interface. The one-time group/Match-block
 # setup (GatewayPorts clientspecified, remote-forwarding only) runs every
@@ -28,7 +28,7 @@ Usage: sudo bash provision-host.sh --name NAME --port PORT --pubkey KEY
 Required:
   --name NAME     Host label (letters, digits, dashes/underscores only) —
                    the system account is host-NAME
-  --port PORT     This host's unique forwarded port, from the Pi's registry
+  --port PORT     This host's unique forwarded port, from the guac-host's registry
   --pubkey KEY    The host's SSH public key, raw content (one line)
 
 Optional:

@@ -1,88 +1,76 @@
 # server
 
-Scripts for the VPS side of this setup: a custom Tailscale DERP relay
-(`derp/`) and the shared Cloudflare Tunnel (`cloudflared/`) that fronts it,
-both running natively on a cheap VPS — no Docker, no containers. The Pi/guac
-side isn't built yet; this covers only what exists today.
+Shell scripts for running a small self-hosted remote-access stack on
+Ubuntu/Debian machines:
 
-## Why a VPS
+- **`derp/`**: a custom Tailscale DERP relay
+- **`cloudflared/`**: one shared Cloudflare Tunnel in front of the services
+- **`guac/`**: Apache Guacamole for browser-based VNC/RDP into other machines
+- **`vps/`, `utils/`**: SSH bootstrap, hardening and shared helpers
 
-The Pi's home ISP uses CGNAT by default, so no router port-forward can ever
-make it reachable from the internet. The VPS is the one box with a real
-public IP; everything that needs inbound reachability lives here.
+The VPS is the one machine that needs a public IP; everything else reaches
+it over Tailscale or the tunnel. Everything runs natively under systemd
+except Guacamole, which uses Docker Compose.
 
-## End-to-end setup, in order
+## Setting up a VPS
 
-**1. `vps/setup-ssh.sh`** — once, as `root` on a fresh VPS:
+**1. `vps/setup-ssh.sh`**: once, as `root` on a fresh VPS:
 
 ```
-sudo bash vps/setup-ssh.sh -g <your-github-user> -i <chars> -e <you@example.com>
+sudo bash vps/setup-ssh.sh -g <github-user> -i <key-id-chars> -e <you@example.com>
 ```
 
-Creates a `tunnel` user with full sudo, authorizes your key, and hardens
-SSH (disables root/password login). **Disconnect and reconnect as `tunnel`
-after this** — don't keep using the root session.
+Creates an admin account, authorizes your key and hardens SSH. When it
+finishes, reconnect as the account it names.
 
-**2. `vps/setup.sh`** — as `tunnel`, from the new session:
+**2. `vps/setup.sh`**: as that account:
 
 ```
 sudo bash vps/setup.sh -d example.com -e you@example.com
 ```
 
-Joins Tailscale, then runs `derp/setup.sh`'s `-p`/`--prepare` phase
-(installs derper, brings the shared `cloudflared` tunnel up).
+Joins Tailscale, then runs `derp/setup.sh --prepare`: installs derper,
+brings the shared `cloudflared` tunnel up, and prints a `derpMap` block.
+Add that block to your tailnet policy file by hand (Tailscale admin
+console, Access controls), or the tailnet won't use the relay.
 
-**3. `derp/setup.sh -a`** — once DNS is pointed at the VPS and the router's
-UDP 3478 is forwarded:
+**3. `derp/setup.sh -a`**: once `derp.<domain>` points directly at the
+VPS and your provider's firewall allows 80/tcp and 3478/udp:
 
 ```
 sudo bash derp/setup.sh -a
 ```
 
-Gets the real cert, restarts derper, verifies it's live.
+Gets the real certificate, restarts derper, switches the `derp.<domain>`
+DNS record over to the Cloudflare tunnel, and checks derper is live.
 
-Every script above refuses to run unless invoked via `sudo` specifically as
-`tunnel`, and unless hardening has actually completed — see
-`utils/sh/guard.sh`.
+## SSH over Tailscale on an existing machine
 
-## SSH over Tailscale on an existing box
-
-For a box that is already joined to a tailnet and may already have its
-own SSH setup. It only adds access: ufw is never enabled or tightened,
-existing `ListenAddress`/`Port`/`AllowUsers`/`Match` config is never
-removed, and sshd is reloaded rather than restarted, so open sessions and
-public/LAN SSH keep working.
+For a machine already joined to a tailnet. It adds SSH access over the
+tailnet and leaves the rest of the machine's SSH setup alone.
 
 ```bash
-sudo bash utils/sh/tailscale-ssh.sh --check   # report only, changes nothing
+sudo bash utils/sh/tailscale-ssh.sh --check   # report only; prints the ssh line
 sudo bash utils/sh/tailscale-ssh.sh           # apply, prompting before each change
 ```
 
-- **auth** — only if password login is still on: checks the user has an
-  authorized key, then adds `/etc/ssh/sshd_config.d/05-pubkey-only.conf`.
-  An already key-only box is left untouched.
-- **listen** — only if sshd is bound to specific addresses that exclude
-  the tailnet IP: adds it as an extra `ListenAddress` and sets
-  `net.ipv4.ip_nonlocal_bind=1` so sshd can start before tailscaled.
-- **firewall** — only if ufw is active: allows the sshd port(s) in on the
-  Tailscale interface.
-- **verify** — checks sshd answers on the tailnet IP and prints the
-  `ssh` line to use.
+By default it enables Tailscale SSH, so logins are authorised by your
+tailnet's SSH policy and no key is needed on the machine; the policy must
+have an `ssh` rule covering it. `--pub_key_only` uses the machine's own
+SSH server over the tailnet instead, and turns off password login if it
+is still on.
 
-`-t` also enables Tailscale SSH (`tailscale set --ssh`), which takes over
-port 22 on the tailnet IP and authorises logins by tailnet ACLs instead of
-sshd keys. `--list-steps` has the full breakdown.
+Both modes end by printing the `ssh` command to use. See `--help` for
+options.
 
 ## Layout
 
-- **`vps/`** — box bootstrap: user creation, hardening, joining Tailscale.
-- **`derp/`** — the DERP relay itself.
-- **`cloudflared/`** — the one shared tunnel fronting derp (and, later,
-  guac/the webserver).
-- **`utils/`** — shared helpers (`sh/`) and requirement definitions
-  (`conf/`) every script above sources or calls instead of duplicating.
+- **`vps/`**: VPS bootstrap and host provisioning
+- **`derp/`**: the DERP relay
+- **`cloudflared/`**: the shared tunnel and its ingress config
+- **`guac/`**: the Guacamole stack and the client-side tunnel script
+- **`wcp/`**: deploy script for the wcp file server
+- **`utils/`**: shared shell helpers (`sh/`) and requirement definitions
+  (`conf/`)
 
-Each has its own README with the details. For the full architecture
-history, open decisions, and what's not built yet (guac, the per-host
-RDP-forwarding path, backups), see
-`docs/research/projects/server/scratch.md`.
+`vps/` and `guac/` have their own READMEs with details.

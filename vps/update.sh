@@ -1,6 +1,6 @@
 #!/bin/bash
-# Run on the VPS (as tunnel), typically invoked remotely by the Pi over
-# its plain SSH key — the Pi already knows its own Tailscale IP and guac's
+# Run on the VPS (as tunnel), typically invoked remotely by the guac-host
+# over its plain SSH key — the guac-host already knows its own Tailscale IP and guac's
 # port, so it fills these flags itself rather than the VPS trying to
 # resolve a peer by name:
 #   ssh tunnel@<vps-tailscale-ip> \

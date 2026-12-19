@@ -1,9 +1,11 @@
 #!/bin/bash
-# Makes the box's own sshd reachable over Tailscale on a box that already
-# runs Tailscale, without closing any existing path: never enables or
-# tightens ufw, never removes sshd listen/port/user config, never restarts
-# sshd (reload only, so open sessions stay up). Turns password login off
-# only if it is still on. See --help and --list-steps.
+# Makes SSH reachable over Tailscale on a box that already runs Tailscale,
+# without closing any existing path. Default: Tailscale SSH, so logins are
+# authorised by the tailnet's SSH policy and need no key on the box.
+# --pub_key_only instead exposes the box's own sshd over the tailnet with
+# key-only login. Never enables or tightens ufw, never removes sshd
+# listen/port/user config, never restarts sshd (reload only, so open
+# sessions stay up). See --help and --list-steps.
 set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,7 +19,7 @@ readonly SYSCTL_DROPIN="/etc/sysctl.d/60-tailscale-ssh.conf"
 ADMIN_USER="${SUDO_USER:-}"
 ASSUME_YES="0"
 CHECK_ONLY="0"
-TS_SSH="0"
+PUBKEY_ONLY="0"
 ONLY=""
 SKIP=""
 START=""
@@ -39,30 +41,36 @@ Usage: sudo bash tailscale-ssh.sh [options]
 For a box that is already joined to a tailnet. Only adds access — any
 existing SSH path (public IP, LAN, other keys/ports) keeps working.
 
+By default enables Tailscale SSH: logins over the tailnet are authorised by
+the tailnet's SSH policy, so no key is needed on this box.
+
 Optional:
-  -u, --user NAME      Account that will log in over the tailnet; must have
-                       an authorized key before password login is turned
-                       off (default: whoever ran sudo)
-  -c, --check          Report the current state and what would change, then
-                       exit without changing anything
-  -t, --tailscale-ssh  Also run 'tailscale set --ssh' (Tailscale SSH: login
-                       governed by tailnet ACLs, intercepts port 22 on the
-                       tailnet IP)
-  -y, --yes            Don't prompt before changing sshd or sysctl config
-  --only STEPS         Run only these comma-separated steps
-  --skip STEPS         Run all steps except these comma-separated ones
-  --start STEP         Resume from this step onward (skip everything before it)
-  --list-steps         Print available steps and exit
-  -h, --help           Show this help and exit
+  --pub_key_only   Use this box's own sshd over the tailnet instead, with
+                   key-only login (the user needs an authorized key here)
+  -u, --user NAME  Account shown in the connect line; with --pub_key_only,
+                   must have an authorized key before password login is
+                   turned off (default: whoever ran sudo)
+  -c, --check      Report the current state and what would change, then
+                   exit without changing anything
+  -y, --yes        Don't prompt before changing tailscale, sshd or sysctl
+  --only STEPS     Run only these comma-separated steps
+  --skip STEPS     Run all steps except these comma-separated ones
+  --start STEP     Resume from this step onward (skip everything before it)
+  --list-steps     Print available steps and exit
+  -h, --help       Show this help and exit
 USAGE
 }
 
 list_steps() {
     cat << 'STEPS'
-Always first (read-only): check the tailnet IP, sshd's effective config and
-the firewall, and report what the steps below would change.
+Always first (read-only): check the tailnet, and report what the steps
+below would change.
 
-Steps (run in this order by default):
+Default steps:
+  tailscale-ssh  'tailscale set --ssh', unless already on.
+  verify         Check Tailscale SSH is on and print how to connect.
+
+--pub_key_only steps:
   auth           Only if password/keyboard-interactive login is on: confirm
                  --user has a key, then add 05-pubkey-only.conf and reload
                  sshd. Already key-only: nothing changes.
@@ -71,7 +79,6 @@ Steps (run in this order by default):
                  and allow binding it before tailscaled is up at boot.
   firewall       Only if ufw is active: allow each sshd port in on the
                  Tailscale interface. Inactive ufw stays inactive.
-  tailscale-ssh  Only with -t: 'tailscale set --ssh'.
   verify         Check sshd answers on the tailnet IP and print how to connect.
 STEPS
 }
@@ -101,6 +108,10 @@ confirm() {
     local reply
     read -rp "$prompt [y/N] " reply
     [[ "$reply" =~ ^[Yy]$ ]]
+}
+
+tailscale_ssh_on() {
+    [[ "$(tailscale debug prefs 2> /dev/null || true)" == *'"RunSSH": true'* ]]
 }
 
 # Effective sshd config, scoped to --user arriving over the tailnet so any
@@ -150,18 +161,18 @@ reload_sshd() {
 }
 
 # Prints the ssh line(s) to reach this box over the tailnet, by MagicDNS
-# name and by IP, one pair per sshd port.
+# name and by IP: port 22 for Tailscale SSH, each sshd port otherwise.
 print_connect() {
-    local port flag user="${ADMIN_USER:-<user>}"
+    local ports="22" port flag user="${ADMIN_USER:-<user>}"
+    if [[ "$PUBKEY_ONLY" == "1" ]]; then
+        ports="$(sshd_value port)"
+    fi
     while IFS= read -r port; do
         flag=""
         [[ "$port" != "22" ]] && flag="-p $port "
         [[ -n "$TS_NAME" ]] && print_info "Connect: ssh ${flag}${user}@${TS_NAME}"
         print_info "Connect: ssh ${flag}${user}@${TS_IP}"
-    done <<< "$(sshd_value port)"
-    if [[ "$TS_SSH" == "1" ]]; then
-        print_info "Connect: tailscale ssh ${user}@${TS_NAME:-$TS_IP}"
-    fi
+    done <<< "$ports"
 }
 
 
@@ -182,28 +193,43 @@ detect() {
     TS_NAME="$(tailscale status --self --peers=false 2> /dev/null \
         | awk 'NR == 1 { print $2 }' || true)"
 
-    if ! command -v sshd &> /dev/null; then
+    # sshd is only required for --pub_key_only; otherwise it is just reported.
+    if command -v sshd &> /dev/null; then
+        if systemctl cat ssh.service &> /dev/null; then
+            SSH_UNIT="ssh"
+        else
+            SSH_UNIT="sshd"
+        fi
+        SSHD_CONF="$(sshd_effective)"
+    elif [[ "$PUBKEY_ONLY" == "1" ]]; then
         print_error "sshd is not installed — see utils/conf/openssh.conf"
         exit 1
     fi
-    if systemctl cat ssh.service &> /dev/null; then
-        SSH_UNIT="ssh"
-    else
-        SSH_UNIT="sshd"
-    fi
-    SSHD_CONF="$(sshd_effective)"
 }
 
 
 # Steps
 
 step_check() {
+    print_info "Tailnet: $TS_IP on ${TS_IFACE:-<no interface: userspace networking>}"
+
+    if [[ "$PUBKEY_ONLY" != "1" ]]; then
+        if tailscale_ssh_on; then
+            print_info "tailscale-ssh: already on — no change"
+        else
+            print_info "tailscale-ssh: off — would run 'tailscale set --ssh'"
+            CHANGES="1"
+        fi
+        if [[ -n "$SSHD_CONF" ]]; then
+            print_info "sshd: left as is (public/LAN SSH unchanged)"
+        fi
+        return
+    fi
+
     local ports
     ports="$(sshd_value port | paste -sd, -)"
-    print_info "Tailnet: $TS_IP on ${TS_IFACE:-<no interface: userspace networking>}"
     print_info "sshd: unit $SSH_UNIT, port(s) $ports"
     print_info "sshd listens on: $(sshd_value listenaddress | paste -sd' ' -)"
-
     if password_login_on; then
         print_info "auth: password login is ON — would add $AUTH_DROPIN"
         CHANGES="1"
@@ -227,6 +253,20 @@ step_check() {
     if [[ "$(iptables -S INPUT 2> /dev/null || true)" == "-P INPUT DROP"* ]]; then
         print_warn "iptables INPUT policy is DROP outside ufw — not touched here"
     fi
+}
+
+step_tailscale_ssh() {
+    if tailscale_ssh_on; then
+        print_info "tailscale-ssh: already on — no change"
+        return
+    fi
+    if grep -qx 22 <<< "$(sshd_value port)"; then
+        print_warn "Tailscale SSH will answer port 22 on $TS_IP, sshd keeps the rest"
+    fi
+    confirm "Enable Tailscale SSH ('tailscale set --ssh')?" \
+        || { print_warn "tailscale-ssh: skipped, nothing changed"; return; }
+    tailscale set --ssh
+    print_info "tailscale-ssh: enabled"
 }
 
 step_auth() {
@@ -356,15 +396,18 @@ step_firewall() {
     print_info "firewall: ssh allowed in on $TS_IFACE"
 }
 
-step_tailscale_ssh() {
-    if grep -qx 22 <<< "$(sshd_value port)"; then
-        print_warn "Tailscale SSH takes over port 22 on $TS_IP; other addresses keep sshd"
-    fi
-    tailscale set --ssh
-    print_info "tailscale-ssh: enabled"
-}
-
 step_verify() {
+    if [[ "$PUBKEY_ONLY" != "1" ]]; then
+        if tailscale_ssh_on; then
+            print_info "verify: Tailscale SSH is on"
+        else
+            print_warn "verify: Tailscale SSH is off"
+        fi
+        print_hint "Logins need an 'ssh' rule in the tailnet policy covering this box"
+        print_connect
+        return
+    fi
+
     local port
     while IFS= read -r port; do
         if timeout 5 bash -c "exec 3<>/dev/tcp/$TS_IP/$port && head -c 7 <&3" \
@@ -382,9 +425,9 @@ step_verify() {
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --pub_key_only) PUBKEY_ONLY="1"; shift ;;
         -u|--user) ADMIN_USER="$2"; shift 2 ;;
         -c|--check) CHECK_ONLY="1"; shift ;;
-        -t|--tailscale-ssh) TS_SSH="1"; shift ;;
         -y|--yes) ASSUME_YES="1"; shift ;;
         --only) ONLY="$2"; shift 2 ;;
         --skip) SKIP="$2"; shift 2 ;;
@@ -412,12 +455,13 @@ if [[ "$CHECK_ONLY" == "1" ]]; then
     exit 0
 fi
 
-should_run "auth"     && step_auth
-should_run "listen"   && step_listen
-should_run "firewall" && step_firewall
-if should_run "tailscale-ssh" && [[ "$TS_SSH" == "1" ]]; then
-    step_tailscale_ssh
+if [[ "$PUBKEY_ONLY" == "1" ]]; then
+    should_run "auth"     && step_auth
+    should_run "listen"   && step_listen
+    should_run "firewall" && step_firewall
+else
+    should_run "tailscale-ssh" && step_tailscale_ssh
 fi
-should_run "verify"   && step_verify
+should_run "verify" && step_verify
 
 print_info "Done"

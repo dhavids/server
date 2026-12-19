@@ -1,5 +1,5 @@
 #!/bin/bash
-# Stands up Guacamole on the Pi (guacd + guacamole webapp + postgres, via
+# Stands up Guacamole on the guac-host (guacd + guacamole webapp + postgres, via
 # Docker). Two phases, run separately: --prepare (no outside-world
 # dependency beyond joining the tailnet) and --activate (needs the VPS
 # reachable over the tailnet — runs vps/update.sh there, over ssh, to wire
@@ -56,7 +56,7 @@ Optional:
                    RDP provisioning isn't built yet (needs the host->port
                    registry decided first).
   --vps-host HOST  VPS's Tailscale IP/hostname, for -a
-  -i, --vps-id ID  VPS's <hostname-prefix>-<ip-suffix> (e.g. v22-62),
+  -i, --vps-id ID  VPS's <hostname-prefix>-<ip-suffix> (e.g. vps1-12),
                    resolved via 'tailscale status' — alternative to
                    --vps-host. If neither is given, -a auto-resolves to
                    the one tailnet peer whose hostname contains "vps" —

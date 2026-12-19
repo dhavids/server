@@ -1,5 +1,5 @@
 #!/bin/bash
-# Resolves a short <hostname-prefix>-<ip-suffix> id (e.g. v22-62) against
+# Resolves a short <hostname-prefix>-<ip-suffix> id (e.g. vps1-12) against
 # `tailscale status`'s peer list, for typing a memorable id instead of a
 # full IP/hostname. Source, don't execute. Assumes print.sh is in scope.
 
@@ -20,10 +20,10 @@ suggest_tailscale_peers() {
 }
 
 # Prints (stdout) the one tailnet peer's IP matching $1 — tried first as
-# <hostname-prefix>-<ip-suffix> (e.g. v22-62: hostname starts with "v22",
-# IP ends with "62"), then, if that finds nothing, as a plain substring
-# anywhere in the hostname (e.g. netcup, vps, or a hyphenated hostname
-# like netcup-vps). Refuses on zero or multiple matches.
+# <hostname-prefix>-<ip-suffix> (e.g. vps1-12: hostname starts with "vps1",
+# IP ends with "12"), then, if that finds nothing, as a plain substring
+# anywhere in the hostname (e.g. vps, or a hyphenated hostname
+# like my-vps). Refuses on zero or multiple matches.
 resolve_tailscale_peer() {
     local id="$1"
     local status

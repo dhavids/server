@@ -48,7 +48,7 @@ Optional:
                          here; vnc only)
   --vps-host HOST       VPS's Tailscale IP/hostname — reached from here,
                          and the bind address the host's forwarded port
-                         gets restricted to (so only the Pi can reach it)
+                         gets restricted to (so only the guac-host can reach it)
   -i, --vps-id ID       VPS's <hostname-prefix>-<ip-suffix>, resolved via
                          'tailscale status' — alternative to --vps-host. If
                          neither is given, auto-resolves to the one tailnet

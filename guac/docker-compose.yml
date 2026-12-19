@@ -34,7 +34,7 @@ services:
     # Bound to the Tailscale IP specifically, not 127.0.0.1 (cloudflared
     # reaching this runs on a different box, the VPS, over the tailnet) and
     # not 0.0.0.0 (Docker's published ports bypass ufw via iptables, so an
-    # unscoped bind would be reachable from the Pi's public interface too).
+    # unscoped bind would be reachable from the host's public interface too).
     ports:
       - "${TAILSCALE_IP}:8080:8080"
 

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Box-level hardening, run once on any box (VPS or Pi) before any target's
+# Box-level hardening, run once on any box (VPS or guac-host) before any target's
 # setup comes up — not specific to derp/guac/cloudflared, which each open
 # their own ports separately. See --help and --list-steps for the full
 # breakdown.
@@ -139,7 +139,7 @@ step_ssh_harden() {
     fi
 
     command -v curl &> /dev/null || { apt-get update; apt-get install -y curl; }
-    # Public IP alone is wrong for a box reached over LAN/VPN (e.g. a Pi
+    # Public IP alone is wrong for a box reached over LAN/VPN (e.g. a box
     # behind NAT, with no port forwarded) — list every address it might
     # actually be reached through and let the admin pick the right one.
     local public_ip local_ips

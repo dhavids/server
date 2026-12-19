@@ -55,7 +55,7 @@ Optional:
   -t, --tunnel-prefix NAME  Passed through to cloudflared/start.sh (default: vps)
   --derp-host HOST        Override the derived SUBDOMAIN.DOMAIN entirely
   --derper-port PORT      Internal port derper listens on (default: 8443)
-  --stun-port PORT        STUN port, must match the router's forwarded port (default: 3478)
+  --stun-port PORT        STUN port, opened in ufw (default: 3478)
   -p, --prepare           Run only the phase with no outside-world dependency
                           (default when no step-selecting flag is given)
   -a, --activate          Run only the phase that needs DNS/port-80 working
