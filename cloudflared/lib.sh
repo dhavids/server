@@ -10,7 +10,7 @@ source "$SERVER_ROOT/utils/sh/print.sh"
 source "$SERVER_ROOT/utils/sh/guard.sh"
 
 readonly CONFIG_OUT="/etc/cloudflared/config.yml"
-readonly TARGET_DIRS="derp guac webserver"
+readonly TARGET_DIRS="derp guac webserver wcp"
 # Glob, not a fixed name: a target can have more than one fragment (e.g.
 # guac registering several subdomains at once, each its own guac-host).
 readonly FRAGMENT_GLOB="cloudflared.ingress*.yml"
