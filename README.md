@@ -44,15 +44,18 @@ sudo bash derp/setup.sh -a
 Gets the real certificate, restarts derper, switches the `derp.<domain>`
 DNS record over to the Cloudflare tunnel, and checks derper is live.
 
-## SSH over Tailscale on an existing machine
+## SSH over Tailscale on any machine
 
-For a machine already joined to a tailnet. It adds SSH access over the
-tailnet and leaves the rest of the machine's SSH setup alone.
+Installs Tailscale and joins the tailnet if needed, turns on its
+auto-update, and adds SSH access over the tailnet. The rest of the
+machine's SSH setup is left alone.
 
 ```bash
 sudo bash utils/sh/tailscale-ssh.sh --check   # report only; prints the ssh line
 sudo bash utils/sh/tailscale-ssh.sh           # apply, prompting before each change
 ```
+
+`--nopasswd` also lets your account use sudo without a password.
 
 By default it enables Tailscale SSH, so logins are authorised by your
 tailnet's SSH policy and no key is needed on the machine; the policy must

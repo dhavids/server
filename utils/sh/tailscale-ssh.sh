@@ -1,6 +1,7 @@
 #!/bin/bash
-# Makes SSH reachable over Tailscale on a box that already runs Tailscale,
-# without closing any existing path. Default: Tailscale SSH, so logins are
+# Makes SSH reachable over Tailscale without closing any existing path:
+# installs Tailscale and joins the tailnet if needed, turns on its
+# auto-update, then by default enables Tailscale SSH, so logins are
 # authorised by the tailnet's SSH policy and need no key on the box.
 # --pub_key_only instead exposes the box's own sshd over the tailnet with
 # key-only login. Never enables or tightens ufw, never removes sshd
@@ -20,6 +21,7 @@ ADMIN_USER="${SUDO_USER:-}"
 ASSUME_YES="0"
 CHECK_ONLY="0"
 PUBKEY_ONLY="0"
+NOPASSWD="0"
 ONLY=""
 SKIP=""
 START=""
@@ -38,21 +40,23 @@ usage() {
     cat << 'USAGE'
 Usage: sudo bash tailscale-ssh.sh [options]
 
-For a box that is already joined to a tailnet. Only adds access — any
-existing SSH path (public IP, LAN, other keys/ports) keeps working.
-
-By default enables Tailscale SSH: logins over the tailnet are authorised by
-the tailnet's SSH policy, so no key is needed on this box.
+Installs Tailscale and joins the tailnet if needed (a login URL is shown
+once), turns on Tailscale auto-update, then by default enables Tailscale
+SSH: logins over the tailnet are authorised by the tailnet's SSH policy, so
+no key is needed on this box. Only adds access — any existing SSH path
+(public IP, LAN, other keys/ports) keeps working.
 
 Optional:
+  --nopasswd       Also let --user run sudo without a password
   --pub_key_only   Use this box's own sshd over the tailnet instead, with
                    key-only login (the user needs an authorized key here)
-  -u, --user NAME  Account shown in the connect line; with --pub_key_only,
-                   must have an authorized key before password login is
-                   turned off (default: whoever ran sudo)
+  -u, --user NAME  Account shown in the connect line and given --nopasswd;
+                   with --pub_key_only, must have an authorized key before
+                   password login is turned off (default: whoever ran sudo)
   -c, --check      Report the current state and what would change, then
                    exit without changing anything
   -y, --yes        Don't prompt before changing tailscale, sshd or sysctl
+                   (joining the tailnet still needs the login URL opened)
   --only STEPS     Run only these comma-separated steps
   --skip STEPS     Run all steps except these comma-separated ones
   --start STEP     Resume from this step onward (skip everything before it)
@@ -63,8 +67,13 @@ USAGE
 
 list_steps() {
     cat << 'STEPS'
-Always first (read-only): check the tailnet, and report what the steps
-below would change.
+Always first:
+  install        Install Tailscale, unless already installed.
+  join           'tailscale up' unless already joined, then turn on
+                 Tailscale auto-update.
+  nopasswd       Only with --nopasswd: let --user sudo without a password.
+
+Then (read-only) report what the steps below would change.
 
 Default steps:
   tailscale-ssh  'tailscale set --ssh', unless already on.
@@ -112,6 +121,10 @@ confirm() {
 
 tailscale_ssh_on() {
     [[ "$(tailscale debug prefs 2> /dev/null || true)" == *'"RunSSH": true'* ]]
+}
+
+auto_update_on() {
+    [[ "$(tailscale debug prefs 2> /dev/null || true)" == *'"Apply": true'* ]]
 }
 
 # Effective sshd config, scoped to --user arriving over the tailnet so any
@@ -176,16 +189,11 @@ print_connect() {
 
 # Detect
 
+# Returns 1 if tailscale is missing or not joined to a tailnet.
 detect() {
-    if ! command -v tailscale &> /dev/null; then
-        print_error "tailscale is not installed — this script is for boxes that run it"
-        exit 1
-    fi
+    command -v tailscale &> /dev/null || return 1
     TS_IP="$(tailscale ip -4 2> /dev/null | head -n 1 || true)"
-    if [[ -z "$TS_IP" ]]; then
-        print_error "Not joined to a tailnet (no 'tailscale ip -4'). Run 'tailscale up'."
-        exit 1
-    fi
+    [[ -n "$TS_IP" ]] || return 1
     TS_IFACE="$(ip -o -4 addr show | awk -v ip="$TS_IP" \
         '{ split($4, a, "/"); if (a[1] == ip) { print $2; exit } }')"
     TS_NAME="$(tailscale status --self --peers=false 2> /dev/null \
@@ -208,8 +216,51 @@ detect() {
 
 # Steps
 
+step_install() {
+    bash "$SCRIPT_DIR/install-req.sh" tailscale
+}
+
+step_join() {
+    if tailscale ip -4 &> /dev/null; then
+        print_info "join: already on the tailnet ($(tailscale ip -4 | head -n 1))"
+    else
+        print_info "join: running 'tailscale up' — open the URL it prints to log in"
+        tailscale up
+        if ! tailscale ip -4 &> /dev/null; then
+            print_error "join: 'tailscale up' returned but no tailnet IP is assigned"
+            exit 1
+        fi
+    fi
+
+    if auto_update_on; then
+        print_info "join: auto-update already on"
+    elif tailscale set --auto-update; then
+        print_info "join: auto-update turned on"
+    else
+        print_warn "join: auto-update not supported by this install — left off"
+    fi
+}
+
+step_nopasswd() {
+    bash "$SCRIPT_DIR/install-req.sh" --user "$ADMIN_USER" sudo-nopasswd
+}
+
 step_check() {
     print_info "Tailnet: $TS_IP on ${TS_IFACE:-<no interface: userspace networking>}"
+    # Auto-update is reported only: some installs can't turn it on.
+    if auto_update_on; then
+        print_info "auto-update: on"
+    else
+        print_info "auto-update: off — the join step turns it on"
+    fi
+    if [[ "$NOPASSWD" == "1" ]]; then
+        if [[ -f "/etc/sudoers.d/$ADMIN_USER" ]]; then
+            print_info "nopasswd: already set for $ADMIN_USER"
+        else
+            print_info "nopasswd: would let $ADMIN_USER sudo without a password"
+            CHANGES="1"
+        fi
+    fi
 
     if [[ "$PUBKEY_ONLY" != "1" ]]; then
         if tailscale_ssh_on; then
@@ -442,6 +493,7 @@ step_verify() {
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --pub_key_only) PUBKEY_ONLY="1"; shift ;;
+        --nopasswd) NOPASSWD="1"; shift ;;
         -u|--user) ADMIN_USER="$2"; shift 2 ;;
         -c|--check) CHECK_ONLY="1"; shift ;;
         -y|--yes) ASSUME_YES="1"; shift ;;
@@ -459,9 +511,13 @@ require_root || { usage; exit 1; }
 
 # Run
 
-detect
-step_check
 if [[ "$CHECK_ONLY" == "1" ]]; then
+    if ! detect; then
+        print_info "tailscale: not installed or not joined — would install and join"
+        print_info "Changes needed — re-run without --check"
+        exit 0
+    fi
+    step_check
     if [[ "$CHANGES" == "1" ]]; then
         print_info "Changes needed — re-run without --check"
         exit 0
@@ -474,6 +530,15 @@ if [[ "$CHECK_ONLY" == "1" ]]; then
     fi
     exit 0
 fi
+
+should_run "install" && step_install
+should_run "join" && step_join
+[[ "$NOPASSWD" == "1" ]] && should_run "nopasswd" && step_nopasswd
+if ! detect; then
+    print_error "Not joined to a tailnet — run without skipping install/join"
+    exit 1
+fi
+step_check
 
 if [[ "$PUBKEY_ONLY" == "1" ]]; then
     should_run "auth"     && step_auth
