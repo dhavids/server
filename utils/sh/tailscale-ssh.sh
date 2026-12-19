@@ -1,0 +1,423 @@
+#!/bin/bash
+# Makes the box's own sshd reachable over Tailscale on a box that already
+# runs Tailscale, without closing any existing path: never enables or
+# tightens ufw, never removes sshd listen/port/user config, never restarts
+# sshd (reload only, so open sessions stay up). Turns password login off
+# only if it is still on. See --help and --list-steps.
+set -euo pipefail
+
+readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/print.sh"
+source "$SCRIPT_DIR/guard.sh"
+
+readonly AUTH_DROPIN="/etc/ssh/sshd_config.d/05-pubkey-only.conf"
+readonly LISTEN_DROPIN="/etc/ssh/sshd_config.d/06-tailscale-listen.conf"
+readonly SYSCTL_DROPIN="/etc/sysctl.d/60-tailscale-ssh.conf"
+
+ADMIN_USER="${SUDO_USER:-}"
+ASSUME_YES="0"
+CHECK_ONLY="0"
+TS_SSH="0"
+ONLY=""
+SKIP=""
+START=""
+
+TS_IP=""
+TS_IFACE=""
+TS_NAME=""
+SSH_UNIT=""
+SSHD_CONF=""
+CHANGES="0"
+
+
+# Usage
+
+usage() {
+    cat << 'USAGE'
+Usage: sudo bash tailscale-ssh.sh [options]
+
+For a box that is already joined to a tailnet. Only adds access — any
+existing SSH path (public IP, LAN, other keys/ports) keeps working.
+
+Optional:
+  -u, --user NAME      Account that will log in over the tailnet; must have
+                       an authorized key before password login is turned
+                       off (default: whoever ran sudo)
+  -c, --check          Report the current state and what would change, then
+                       exit without changing anything
+  -t, --tailscale-ssh  Also run 'tailscale set --ssh' (Tailscale SSH: login
+                       governed by tailnet ACLs, intercepts port 22 on the
+                       tailnet IP)
+  -y, --yes            Don't prompt before changing sshd or sysctl config
+  --only STEPS         Run only these comma-separated steps
+  --skip STEPS         Run all steps except these comma-separated ones
+  --start STEP         Resume from this step onward (skip everything before it)
+  --list-steps         Print available steps and exit
+  -h, --help           Show this help and exit
+USAGE
+}
+
+list_steps() {
+    cat << 'STEPS'
+Always first (read-only): check the tailnet IP, sshd's effective config and
+the firewall, and report what the steps below would change.
+
+Steps (run in this order by default):
+  auth           Only if password/keyboard-interactive login is on: confirm
+                 --user has a key, then add 05-pubkey-only.conf and reload
+                 sshd. Already key-only: nothing changes.
+  listen         Only if sshd is bound to specific addresses that exclude
+                 the tailnet IP: add the tailnet IP as an extra ListenAddress
+                 and allow binding it before tailscaled is up at boot.
+  firewall       Only if ufw is active: allow each sshd port in on the
+                 Tailscale interface. Inactive ufw stays inactive.
+  tailscale-ssh  Only with -t: 'tailscale set --ssh'.
+  verify         Check sshd answers on the tailnet IP and print how to connect.
+STEPS
+}
+
+
+# Helpers
+
+should_run() {
+    local step="$1"
+    if [[ -n "$ONLY" ]]; then
+        case ",$ONLY," in *",$step,"*) return 0 ;; *) return 1 ;; esac
+    fi
+    if [[ -n "$START" ]]; then
+        if [[ "$step" == "$START" ]]; then STARTED="1"; fi
+        [[ "${STARTED:-}" == "1" ]]
+        return
+    fi
+    if [[ -n "$SKIP" ]]; then
+        case ",$SKIP," in *",$step,"*) return 1 ;; *) return 0 ;; esac
+    fi
+    return 0
+}
+
+confirm() {
+    local prompt="$1"
+    [[ "$ASSUME_YES" == "1" ]] && return 0
+    local reply
+    read -rp "$prompt [y/N] " reply
+    [[ "$reply" =~ ^[Yy]$ ]]
+}
+
+# Effective sshd config, scoped to --user arriving over the tailnet so any
+# Match block that applies to that login is included.
+sshd_effective() {
+    if [[ -n "$ADMIN_USER" ]]; then
+        sshd -T -C "user=$ADMIN_USER,host=$(hostname),addr=$TS_IP"
+    else
+        sshd -T
+    fi
+}
+
+# Prints every value of one sshd -T keyword (lowercase), one line each.
+sshd_value() {
+    awk -v k="$1" '$1 == k { $1 = ""; sub(/^ /, ""); print }' <<< "$SSHD_CONF"
+}
+
+password_login_on() {
+    [[ "$(sshd_value passwordauthentication)" == "yes" ]] && return 0
+    [[ "$(sshd_value kbdinteractiveauthentication)" == "yes" ]] && return 0
+    [[ "$(sshd_value challengeresponseauthentication)" == "yes" ]]
+}
+
+# True if sshd listens on a wildcard address or already on the tailnet IP.
+listen_reachable() {
+    local addr
+    while IFS= read -r addr; do
+        case "$addr" in
+            0.0.0.0:*|"[::]:"*|"$TS_IP:"*) return 0 ;;
+        esac
+    done <<< "$(sshd_value listenaddress)"
+    return 1
+}
+
+ufw_active() {
+    command -v ufw &> /dev/null && [[ "$(ufw status 2> /dev/null)" == "Status: active"* ]]
+}
+
+reload_sshd() {
+    if ! sshd -t; then
+        print_error "sshd -t rejected the new config"
+        return 1
+    fi
+    if systemctl is-active --quiet "$SSH_UNIT"; then
+        systemctl reload "$SSH_UNIT"
+    fi
+}
+
+# Prints the ssh line(s) to reach this box over the tailnet, by MagicDNS
+# name and by IP, one pair per sshd port.
+print_connect() {
+    local port flag user="${ADMIN_USER:-<user>}"
+    while IFS= read -r port; do
+        flag=""
+        [[ "$port" != "22" ]] && flag="-p $port "
+        [[ -n "$TS_NAME" ]] && print_info "Connect: ssh ${flag}${user}@${TS_NAME}"
+        print_info "Connect: ssh ${flag}${user}@${TS_IP}"
+    done <<< "$(sshd_value port)"
+    if [[ "$TS_SSH" == "1" ]]; then
+        print_info "Connect: tailscale ssh ${user}@${TS_NAME:-$TS_IP}"
+    fi
+}
+
+
+# Detect
+
+detect() {
+    if ! command -v tailscale &> /dev/null; then
+        print_error "tailscale is not installed — this script is for boxes that run it"
+        exit 1
+    fi
+    TS_IP="$(tailscale ip -4 2> /dev/null | head -n 1 || true)"
+    if [[ -z "$TS_IP" ]]; then
+        print_error "Not joined to a tailnet (no 'tailscale ip -4'). Run 'tailscale up'."
+        exit 1
+    fi
+    TS_IFACE="$(ip -o -4 addr show | awk -v ip="$TS_IP" \
+        '{ split($4, a, "/"); if (a[1] == ip) { print $2; exit } }')"
+    TS_NAME="$(tailscale status --self --peers=false 2> /dev/null \
+        | awk 'NR == 1 { print $2 }' || true)"
+
+    if ! command -v sshd &> /dev/null; then
+        print_error "sshd is not installed — see utils/conf/openssh.conf"
+        exit 1
+    fi
+    if systemctl cat ssh.service &> /dev/null; then
+        SSH_UNIT="ssh"
+    else
+        SSH_UNIT="sshd"
+    fi
+    SSHD_CONF="$(sshd_effective)"
+}
+
+
+# Steps
+
+step_check() {
+    local ports
+    ports="$(sshd_value port | paste -sd, -)"
+    print_info "Tailnet: $TS_IP on ${TS_IFACE:-<no interface: userspace networking>}"
+    print_info "sshd: unit $SSH_UNIT, port(s) $ports"
+    print_info "sshd listens on: $(sshd_value listenaddress | paste -sd' ' -)"
+
+    if password_login_on; then
+        print_info "auth: password login is ON — would add $AUTH_DROPIN"
+        CHANGES="1"
+    else
+        print_info "auth: already key-only — no change"
+    fi
+    if [[ -z "$TS_IFACE" ]]; then
+        print_warn "userspace networking: listen/firewall steps will be skipped"
+    elif listen_reachable; then
+        print_info "listen: already reachable on $TS_IP — no change"
+    else
+        print_info "listen: restricted — would add ListenAddress $TS_IP"
+        CHANGES="1"
+    fi
+    if ufw_active; then
+        print_info "firewall: ufw active — would allow port(s) $ports in on $TS_IFACE"
+        CHANGES="1"
+    else
+        print_info "firewall: ufw not active — no change"
+    fi
+    if [[ "$(iptables -S INPUT 2> /dev/null || true)" == "-P INPUT DROP"* ]]; then
+        print_warn "iptables INPUT policy is DROP outside ufw — not touched here"
+    fi
+}
+
+step_auth() {
+    if ! password_login_on; then
+        print_info "auth: password login already off — sshd auth left untouched"
+        return
+    fi
+    if [[ "$(sshd_value authenticationmethods)" != "any" ]]; then
+        print_warn "auth: AuthenticationMethods is customised (e.g. MFA) — left untouched"
+        return
+    fi
+    if [[ "$(sshd_value pubkeyauthentication)" != "yes" ]]; then
+        print_error "auth: PubkeyAuthentication is off — key-only would lock out"
+        exit 1
+    fi
+    if [[ -z "$ADMIN_USER" ]]; then
+        print_error "auth: --user is required (couldn't infer it from \$SUDO_USER)"
+        exit 1
+    fi
+
+    # Check --user has a key in one of sshd's AuthorizedKeysFile paths
+    local home files file found=""
+    home="$(getent passwd "$ADMIN_USER" | cut -d: -f6)"
+    if [[ -z "$home" ]]; then
+        print_error "auth: no such user: $ADMIN_USER"
+        exit 1
+    fi
+    if [[ "$(sshd_value authorizedkeyscommand)" != "none" ]]; then
+        print_warn "auth: keys come from AuthorizedKeysCommand — can't check them here"
+        found="command"
+    fi
+    read -ra files <<< "$(sshd_value authorizedkeysfile)"
+    for file in "${files[@]}"; do
+        file="${file//%h/$home}"
+        file="${file//%u/$ADMIN_USER}"
+        file="${file//%%/%}"
+        [[ "$file" != /* ]] && file="$home/$file"
+        if [[ -z "$found" && -f "$file" ]] && grep -qvE '^[[:space:]]*(#|$)' "$file"; then
+            print_info "auth: found an authorized key for $ADMIN_USER in $file"
+            found="$file"
+        fi
+    done
+    if [[ -z "$found" ]]; then
+        print_error "auth: no authorized key for $ADMIN_USER in: ${files[*]}"
+        exit 1
+    fi
+
+    local include='^[[:space:]]*Include[[:space:]]+(/etc/ssh/)?sshd_config\.d/\*\.conf'
+    if ! grep -qiE "$include" /etc/ssh/sshd_config; then
+        print_error "auth: /etc/ssh/sshd_config has no 'Include sshd_config.d/*.conf'."
+        print_hint "Set 'PasswordAuthentication no' there by hand, or add the Include."
+        exit 1
+    fi
+
+    local prompt="Turn password login off? Open sessions stay up. First confirm"
+    prompt+=" $ADMIN_USER logs in with a key from a second terminal."
+    confirm "$prompt" || { print_warn "auth: skipped, nothing changed"; return; }
+
+    {
+        echo "PasswordAuthentication no"
+        echo "KbdInteractiveAuthentication no"
+    } > "$AUTH_DROPIN"
+    reload_sshd || { rm -f "$AUTH_DROPIN"; exit 1; }
+
+    # An earlier line in sshd_config (first match wins) can still win.
+    SSHD_CONF="$(sshd_effective)"
+    if password_login_on; then
+        rm -f "$AUTH_DROPIN"
+        reload_sshd
+        print_error "auth: an earlier sshd_config line still enables passwords — reverted"
+        exit 1
+    fi
+    print_info "auth: password login off, sshd reloaded"
+}
+
+step_listen() {
+    if [[ -z "$TS_IFACE" ]]; then
+        print_info "listen: userspace networking — skipped"
+        return
+    fi
+    if listen_reachable; then
+        print_info "listen: sshd already reachable on $TS_IP — no change"
+        return
+    fi
+
+    local prompt="Add ListenAddress $TS_IP to sshd, and set net.ipv4.ip_nonlocal_bind=1"
+    prompt+=" so sshd can bind it before tailscaled is up at boot?"
+    confirm "$prompt" || { print_warn "listen: skipped, nothing changed"; return; }
+
+    echo "ListenAddress $TS_IP" > "$LISTEN_DROPIN"
+
+    # Without an Include of sshd_config.d, the drop-in is silently ignored.
+    SSHD_CONF="$(sshd_effective)"
+    if ! listen_reachable; then
+        rm -f "$LISTEN_DROPIN"
+        print_error "listen: sshd ignores $LISTEN_DROPIN (no Include?) — reverted"
+        print_hint "Add 'ListenAddress $TS_IP' to /etc/ssh/sshd_config by hand."
+        exit 1
+    fi
+
+    echo "net.ipv4.ip_nonlocal_bind = 1" > "$SYSCTL_DROPIN"
+    sysctl -q -p "$SYSCTL_DROPIN"
+    reload_sshd || { rm -f "$LISTEN_DROPIN"; exit 1; }
+
+    # Socket-activated sshd takes its listen addresses from ssh.socket.
+    if systemctl is-active --quiet ssh.socket; then
+        systemctl daemon-reload
+        systemctl restart ssh.socket
+    fi
+    print_info "listen: added ListenAddress $TS_IP"
+}
+
+step_firewall() {
+    if [[ -z "$TS_IFACE" ]]; then
+        print_info "firewall: userspace networking — skipped"
+        return
+    fi
+    if ! ufw_active; then
+        print_info "firewall: ufw not active — left as is"
+        return
+    fi
+    local port
+    while IFS= read -r port; do
+        ufw allow in on "$TS_IFACE" to any port "$port" proto tcp \
+            comment "ssh over tailscale"
+    done <<< "$(sshd_value port)"
+    print_info "firewall: ssh allowed in on $TS_IFACE"
+}
+
+step_tailscale_ssh() {
+    if grep -qx 22 <<< "$(sshd_value port)"; then
+        print_warn "Tailscale SSH takes over port 22 on $TS_IP; other addresses keep sshd"
+    fi
+    tailscale set --ssh
+    print_info "tailscale-ssh: enabled"
+}
+
+step_verify() {
+    local port
+    while IFS= read -r port; do
+        if timeout 5 bash -c "exec 3<>/dev/tcp/$TS_IP/$port && head -c 7 <&3" \
+            2> /dev/null | grep -q "^SSH-"; then
+            print_info "verify: sshd answers on $TS_IP:$port"
+        else
+            print_warn "verify: no SSH banner on $TS_IP:$port"
+        fi
+    done <<< "$(sshd_value port)"
+    print_connect
+}
+
+
+# Flag parsing
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -u|--user) ADMIN_USER="$2"; shift 2 ;;
+        -c|--check) CHECK_ONLY="1"; shift ;;
+        -t|--tailscale-ssh) TS_SSH="1"; shift ;;
+        -y|--yes) ASSUME_YES="1"; shift ;;
+        --only) ONLY="$2"; shift 2 ;;
+        --skip) SKIP="$2"; shift 2 ;;
+        --start) START="$2"; shift 2 ;;
+        --list-steps) list_steps; exit 0 ;;
+        -h|--help) usage; exit 0 ;;
+        *) print_error "Unknown flag: $1"; usage; exit 1 ;;
+    esac
+done
+
+require_root || { usage; exit 1; }
+
+
+# Run
+
+detect
+step_check
+if [[ "$CHECK_ONLY" == "1" ]]; then
+    if [[ "$CHANGES" == "0" ]]; then
+        print_info "No change needed — SSH is already reachable over the tailnet"
+    else
+        print_info "Changes needed — re-run without --check, then connect with:"
+    fi
+    print_connect
+    exit 0
+fi
+
+should_run "auth"     && step_auth
+should_run "listen"   && step_listen
+should_run "firewall" && step_firewall
+if should_run "tailscale-ssh" && [[ "$TS_SSH" == "1" ]]; then
+    step_tailscale_ssh
+fi
+should_run "verify"   && step_verify
+
+print_info "Done"

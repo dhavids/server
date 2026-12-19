@@ -45,6 +45,34 @@ Every script above refuses to run unless invoked via `sudo` specifically as
 `tunnel`, and unless hardening has actually completed — see
 `utils/sh/guard.sh`.
 
+## SSH over Tailscale on an existing box
+
+For a box that is already joined to a tailnet and may already have its
+own SSH setup. It only adds access: ufw is never enabled or tightened,
+existing `ListenAddress`/`Port`/`AllowUsers`/`Match` config is never
+removed, and sshd is reloaded rather than restarted, so open sessions and
+public/LAN SSH keep working.
+
+```bash
+sudo bash utils/sh/tailscale-ssh.sh --check   # report only, changes nothing
+sudo bash utils/sh/tailscale-ssh.sh           # apply, prompting before each change
+```
+
+- **auth** — only if password login is still on: checks the user has an
+  authorized key, then adds `/etc/ssh/sshd_config.d/05-pubkey-only.conf`.
+  An already key-only box is left untouched.
+- **listen** — only if sshd is bound to specific addresses that exclude
+  the tailnet IP: adds it as an extra `ListenAddress` and sets
+  `net.ipv4.ip_nonlocal_bind=1` so sshd can start before tailscaled.
+- **firewall** — only if ufw is active: allows the sshd port(s) in on the
+  Tailscale interface.
+- **verify** — checks sshd answers on the tailnet IP and prints the
+  `ssh` line to use.
+
+`-t` also enables Tailscale SSH (`tailscale set --ssh`), which takes over
+port 22 on the tailnet IP and authorises logins by tailnet ACLs instead of
+sshd keys. `--list-steps` has the full breakdown.
+
 ## Layout
 
 - **`vps/`** — box bootstrap: user creation, hardening, joining Tailscale.
