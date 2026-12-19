@@ -66,6 +66,11 @@ is still on.
 Both modes end by printing the `ssh` command to use. See `--help` for
 options.
 
+On Windows, use `utils/ps/tailscale-ssh.ps1` instead: see
+[`utils/ps/README.md`](utils/ps/README.md), which also covers installing
+git with winget. [`utils/README.md`](utils/README.md) lists which script
+to use on which system.
+
 ## Layout
 
 - **`vps/`**: VPS bootstrap and host provisioning
@@ -73,7 +78,7 @@ options.
 - **`cloudflared/`**: the shared tunnel and its ingress config
 - **`guac/`**: the Guacamole stack and the client-side tunnel script
 - **`wcp/`**: deploy script for the wcp file server
-- **`utils/`**: shared shell helpers (`sh/`) and requirement definitions
-  (`conf/`)
+- **`utils/`**: shared shell helpers (`sh/`), requirement definitions
+  (`conf/`) and Windows PowerShell scripts (`ps/`)
 
-`vps/` and `guac/` have their own READMEs with details.
+`vps/`, `guac/` and `utils/` have their own READMEs with details.
