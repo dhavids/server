@@ -91,9 +91,10 @@ merge_config() {
         cat << HEADER
 tunnel: $tunnel_id
 credentials-file: $cred_file
-
-ingress:
 HEADER
+        # Optional CF_PROTOCOL in .env (e.g. http2) pins the edge transport.
+        [[ -n "${CF_PROTOCOL:-}" ]] && echo "protocol: $CF_PROTOCOL"
+        printf '\n%s\n' "ingress:"
         for target in $TARGET_DIRS; do
             local fragment
             for fragment in "$SERVER_ROOT/$target"/$FRAGMENT_GLOB; do
