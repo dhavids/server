@@ -76,7 +76,7 @@ confirm() {
 # Steps
 
 step_stop_service() {
-    if ! systemctl list-unit-files 2>/dev/null | grep -q '^derper\.service'; then
+    if ! systemctl cat derper.service &> /dev/null; then
         print_info "No derper.service found, nothing to do"
         return
     fi
