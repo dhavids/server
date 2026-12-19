@@ -213,10 +213,11 @@ function Test-PasswordLoginOn {
 }
 
 # Admins' keys live in administrators_authorized_keys while sshd_config keeps
-# its default 'Match Group administrators' block; everyone else's in ~\.ssh.
+# its default 'Match Group administrators' block (also before sshd's first
+# start writes sshd_config); everyone else's in ~\.ssh.
 function Get-KeyFile {
     $pattern = '^\s*Match\s+Group\s+administrators'
-    $adminBlock = (Test-Path $SshdConfig) -and
+    $adminBlock = -not (Test-Path $SshdConfig) -or
         (Select-String -Path $SshdConfig -Pattern $pattern -Quiet)
     if ($adminBlock -and (Test-UserIsAdmin)) { return $AdminKeys }
     $profiles = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList"
@@ -231,15 +232,6 @@ function Get-KeyFile {
 function Test-HasKey([string]$File) {
     if (-not (Test-Path $File)) { return $false }
     return [bool](Get-Content $File | Where-Object { $_ -match '^\s*[^#\s]' })
-}
-
-# Succeeds when -User already has a key. Before OpenSSH is installed there
-# is no sshd_config yet; its default sends admins to administrators_authorized_keys.
-function Test-UserHasKey {
-    if (-not (Test-Path $SshdConfig) -and (Test-UserIsAdmin)) {
-        return Test-HasKey $AdminKeys
-    }
-    return Test-HasKey (Get-KeyFile)
 }
 
 # Returns -PublicKey as one checked key line: read from the file when it
@@ -523,7 +515,7 @@ function Invoke-StepKeys {
         Write-Info "keys: key already in $file"
         return
     }
-    if (-not (Confirm-Change "Add this key to $file?")) {
+    if (-not (Confirm-Change "Add this key to ${file}?")) {
         Write-Warn "keys: skipped, nothing changed"
         return
     }
@@ -552,8 +544,9 @@ function Invoke-StepAuth {
             "-GitHubUser/-KeyId, or add one")
     }
 
-    $prompt = "Turn password login off? First confirm $User logs in with a key from"
-    $prompt += " a second terminal. Restarting sshd may close open SSH sessions."
+    $prompt = "Turn password login off? First check from another device that"
+    $prompt += " 'ssh $User@$TsName' logs in with the key, not a password."
+    $prompt += " Restarting sshd may close open SSH sessions."
     if (-not (Confirm-Change $prompt)) {
         Write-Warn "auth: skipped, nothing changed"
         return
@@ -598,7 +591,7 @@ function Invoke-StepFirewall {
         Write-Info "firewall: $DefaultFwRule left open (-TailnetOnly closes it)"
         return
     }
-    $prompt = "Disable $DefaultFwRule? SSH from outside the tailnet stops working."
+    $prompt = "Disable ${DefaultFwRule}? SSH from outside the tailnet stops working."
     if (-not (Confirm-Change $prompt)) {
         Write-Warn "firewall: $DefaultFwRule left open"
         return
@@ -656,7 +649,7 @@ if ($TailnetOnly -and $KeepPublic) {
 if ($PublicKey) { $KeyLine = Resolve-PublicKey }
 # Windows has no Tailscale SSH, so without a key nobody could log in
 if (-not $Check -and -not $PublicKey -and -not $GitHubUser -and (Test-AuthDue) -and
-    -not (Test-UserHasKey)) {
+    -not (Test-HasKey (Get-KeyFile))) {
     Write-Err "A key is required: Windows has no Tailscale SSH, so only keys can log in."
     Write-Hint ("Pass -PublicKey <.pub file or key line>, " +
         "or -GitHubUser <user> -KeyId <chars>.")

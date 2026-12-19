@@ -46,31 +46,15 @@ DNS record over to the Cloudflare tunnel, and checks derper is live.
 
 ## SSH over Tailscale on any machine
 
-Installs Tailscale and joins the tailnet if needed, turns on its
-auto-update, and adds SSH access over the tailnet. The rest of the
-machine's SSH setup is left alone.
-
 ```bash
-sudo bash utils/sh/tailscale-ssh.sh --check   # report only; prints the ssh line
+sudo bash utils/sh/tailscale-ssh.sh --check   # report only
 sudo bash utils/sh/tailscale-ssh.sh           # apply, prompting before each change
 ```
 
-`--nopasswd` also lets your account use sudo without a password.
-
-By default it enables Tailscale SSH, so logins are authorised by your
-tailnet's SSH policy and no key is needed on the machine; the policy must
-have an `ssh` rule covering it. `--pub_key_only` uses the machine's own
-SSH server over the tailnet instead, and turns off password login if it
-is still on; give it your key with `-k <.pub file or key line>` or
-`-g <github-user> -i <last-chars>` (checked, fingerprint shown first).
-
-Both modes end by printing the `ssh` command to use. See `--help` for
-options.
-
-On Windows, use `utils/ps/tailscale-ssh.ps1` instead: see
-[`utils/ps/README.md`](utils/ps/README.md), which also covers installing
-git with winget. [`utils/README.md`](utils/README.md) lists which script
-to use on which system.
+Installs and joins Tailscale if needed and turns on Tailscale SSH, so the
+tailnet's SSH policy decides who logs in. For Windows, key-only login
+(`--pub_key_only`) and the other options, see
+[`utils/README.md`](utils/README.md).
 
 ## Layout
 

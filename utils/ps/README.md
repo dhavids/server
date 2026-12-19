@@ -1,133 +1,76 @@
 # utils/ps: Windows
 
-PowerShell versions of the `utils/sh/` scripts, for Windows 10 (1809 or
-later) and Windows 11. Each script is one self-contained file: it needs
-none of the bash helpers, so it can also be copied over on its own.
+PowerShell scripts for Windows 10 (1809 or later) and 11. Each is one
+file and also works copied over on its own.
 
-## Before you start
+## Get the scripts
 
-Open PowerShell with **Run as administrator** (Start menu, right-click
-*Windows PowerShell*). Every command below runs in that window.
-
-**1. Install git** with winget (built into Windows 10/11):
+In PowerShell opened with **Run as administrator** (type `powershell`
+first if the prompt doesn't start with `PS`):
 
 ```powershell
 winget install --id Git.Git -e
 ```
 
-Close the window and open a new elevated one, so `git` is on the PATH.
-
-**2. Get the repository:**
+Open a new administrator window so `git` is found, then:
 
 ```powershell
-powershell    # only needed if the prompt doesn't start with PS (Command Prompt)
 cd $env:USERPROFILE
 git clone https://github.com/dhavids/server.git
 cd server\utils\ps
 ```
 
-Later, `git pull` in `server` updates it.
-
-**3. Allow the script to run.** Windows blocks scripts by default, so
-start each one through `powershell -ExecutionPolicy Bypass -File`, as
-below. This applies to that one run only; the system policy is unchanged.
+`git pull` in `server` updates it.
 
 ## SSH over Tailscale: `tailscale-ssh.ps1`
 
-Installs Tailscale and joins the tailnet if needed (a login URL is shown
-once), turns on Tailscale auto-update, installs and starts Windows' own
-OpenSSH Server, and lets SSH in from the tailnet. Password login is
-turned off once your account has a key.
-
-**You must give it a key.** Windows can't use Tailscale SSH (Tailscale
-has no SSH server for Windows), so being on the tailnet alone doesn't
-let anyone log in: Windows' own SSH server only accepts the public keys
-you authorize. The script refuses to start without one, unless your
-account already has a key. Pass one of:
-
-- `-GitHubUser <github-user> -KeyId <last-chars-of-key>`: takes the key
-  from `github.com/<github-user>.keys` (public keys only) whose data ends
-  in those characters, or
-- `-PublicKey <file or key>`: the connecting machine's public key, either
-  its `.pub` file copied over (e.g. `id_ed25519.pub`) or the line inside
-  it pasted in quotes.
-
-Either way the key is checked first (a private key file is refused), and
-its type, `SHA256:` fingerprint and comment are shown before you confirm.
-Compare the fingerprint with `ssh-keygen -lf ~/.ssh/id_ed25519.pub` on
-the machine that will connect.
-
-**It takes two runs, with a restart in between**, because Windows only
-finishes installing OpenSSH Server after a restart. Use the same command
-both times:
-
-1. **Setup** installs Tailscale, joins the tailnet (open the login URL it
-   prints) and installs OpenSSH Server. It then stops with
-   `Setup done: restart Windows, then run the same command to configure`.
-2. **Restart Windows.** Tailscale starts again by itself.
-3. **Configure:** open an elevated PowerShell, `cd` back to
-   `server\utils\ps` and run the same command. It starts sshd, adds your
-   key, turns password login off, opens SSH to the tailnet only, and
-   ends by printing the `ssh` command to use from your other machines.
-
-If OpenSSH Server was already installed, one run does everything.
+Lets your other machines SSH into this PC over Tailscale, with key login
+only. Windows has no Tailscale SSH, so give it the public key of the
+machine you will connect from:
 
 ```powershell
-# Report only: what is in place and what would change
-powershell -ExecutionPolicy Bypass -File tailscale-ssh.ps1 -Check
+# A key from github.com/<user>.keys, picked by the last characters of its data
+powershell -ExecutionPolicy Bypass -File tailscale-ssh.ps1 -GitHubUser <user> -KeyId <chars>
 
-# Apply, prompting before each change; authorizes one key from GitHub
-powershell -ExecutionPolicy Bypass -File tailscale-ssh.ps1 -GitHubUser <github-user> -KeyId <last-chars-of-key>
-
-# Or authorize a key yourself: a .pub file, or the key line in quotes
+# Or the key itself: its .pub file, or the line inside it in quotes
 powershell -ExecutionPolicy Bypass -File tailscale-ssh.ps1 -PublicKey .\id_ed25519.pub
-powershell -ExecutionPolicy Bypass -File tailscale-ssh.ps1 -PublicKey "ssh-ed25519 AAAA... me@laptop"
+powershell -ExecutionPolicy Bypass -File tailscale-ssh.ps1 -PublicKey "ssh-ed25519 AAAA... me@pc"
 ```
 
-Before the configure run turns password login off, check from another
-machine that the key logs you in (`ssh <you>@<this-pc>`).
+`-ExecutionPolicy Bypass` applies to that run only. The key's
+fingerprint is shown before it is added: compare it with
+`ssh-keygen -lf ~/.ssh/id_ed25519.pub` on the connecting machine.
 
-This is the Windows equivalent of `utils/sh/tailscale-ssh.sh
---pub_key_only`. On Linux the default needs no key at all: Tailscale SSH
-lets in whoever the tailnet's access rules allow, and the GitHub key
-import is only used with `--pub_key_only`.
+On a machine without OpenSSH Server it takes two runs of the same
+command:
 
-Options (`-Help` for the full text, `-ListSteps` for the steps):
+1. **Setup** installs Tailscale, joins the tailnet (open the login URL it
+   prints) and installs OpenSSH Server, then stops with `Setup done`.
+2. **Restart Windows**: OpenSSH only finishes installing after it.
+3. **Configure** adds the key, turns password login off, allows SSH from
+   the tailnet only, and prints the `ssh` command to connect with.
+
+Before you let it turn password login off, check from another device
+that `ssh <you>@<this-pc>` logs in with the key.
 
 | Option | What it does |
 |---|---|
-| `-User NAME` | Account to authorize and print in the connect line (default: you) |
-| `-PublicKey FILE\|"KEY"` | Add this public key, from a `.pub` file or the key line (instead of `-GitHubUser`) |
-| `-GitHubUser`, `-KeyId` | Add the key from `github.com/<user>.keys` whose data ends in `-KeyId` (3+ characters) |
-| `-TailnetOnly` | On a machine that already had SSH, also disable its default OpenSSH firewall rule, so SSH only works over the tailnet |
-| `-KeepPublic` | When the script installs OpenSSH, keep Windows' general port-22 rule open (fresh installs are tailnet-only otherwise) |
-| `-Check` | Report only, change nothing |
+| `-Check` | Report what is in place and what would change |
+| `-User NAME` | Account to authorize (default: you); must have logged in once |
+| `-TailnetOnly` | On a PC that already had SSH, close port 22 to other networks |
+| `-KeepPublic` | When the script installs OpenSSH, keep port 22 open to all networks |
 | `-Yes` | Don't prompt before changes |
-| `-Only`, `-Skip`, `-Start` | Run some steps only, e.g. `-Only verify` |
+| `-Only`, `-Skip`, `-Start` | Run some steps only, e.g. `-Only firewall` (`-ListSteps`) |
 
 ### Notes
 
-- **Admin keys live elsewhere.** For an account in the Administrators
-  group, sshd ignores `~\.ssh\authorized_keys` and reads
-  `C:\ProgramData\ssh\administrators_authorized_keys`, which only
-  Administrators and SYSTEM may access. The script writes the key to the
-  right file and sets that access.
-- **Password login.** The script adds `PasswordAuthentication no` at the
-  top of `C:\ProgramData\ssh\sshd_config` and keeps the old file as
-  `sshd_config.bak-<time>`. Confirm you can log in with your key from
-  another machine before letting it do this; restarting sshd can drop
-  open SSH sessions, so run it from the console or RDP.
-- **Firewall.** Installing OpenSSH makes Windows open port 22 on every
-  network (rule `OpenSSH-Server-In-TCP`). The script always adds its own
-  rule for tailnet addresses. When the script installed OpenSSH (setup
-  leaves a marker, `C:\ProgramData\tailscale-ssh-fresh`, so configure
-  knows), it then disables Windows' rule, so SSH works over the tailnet
-  only (`-KeepPublic` keeps it). On a machine that already had SSH it
-  leaves that rule alone unless you pass `-TailnetOnly`, so an existing
-  route keeps working. Check it with
-  `Get-NetFirewallRule -Name OpenSSH-Server-In-TCP`.
-- **First login as another account.** `-User` must have logged in to
-  Windows once, so its profile folder exists.
+- Keys of administrator accounts go in
+  `C:\ProgramData\ssh\administrators_authorized_keys`, not `~\.ssh`.
+- Windows' rule `OpenSSH-Server-In-TCP` opens port 22 to every network.
+  The script disables it only when it installed OpenSSH itself;
+  otherwise pass `-TailnetOnly`.
+- Turning password login off restarts sshd, which can drop open SSH
+  sessions; the old config is kept as `sshd_config.bak-<time>`.
 
 ### Undo
 
