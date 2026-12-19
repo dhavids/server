@@ -12,6 +12,7 @@ set -euo pipefail
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/print.sh"
 source "$SCRIPT_DIR/guard.sh"
+source "$SCRIPT_DIR/github_keys.sh"
 
 readonly AUTH_DROPIN="/etc/ssh/sshd_config.d/05-pubkey-only.conf"
 readonly LISTEN_DROPIN="/etc/ssh/sshd_config.d/06-tailscale-listen.conf"
@@ -22,6 +23,10 @@ ASSUME_YES="0"
 CHECK_ONLY="0"
 PUBKEY_ONLY="0"
 NOPASSWD="0"
+PUBKEY=""
+GITHUB_USER=""
+KEY_ID=""
+KEY_LINE=""
 ONLY=""
 SKIP=""
 START=""
@@ -50,6 +55,14 @@ Optional:
   --nopasswd       Also let --user run sudo without a password
   --pub_key_only   Use this box's own sshd over the tailnet instead, with
                    key-only login (the user needs an authorized key here)
+  -k, --pubkey VALUE
+                   With --pub_key_only: authorize this key for --user — a
+                   .pub file or the key line itself. It is checked, and its
+                   fingerprint shown before it is added
+  -g, --github-user NAME
+                   With --pub_key_only: authorize the key from
+                   github.com/NAME.keys that --key-id picks (instead of -k)
+  -i, --key-id ID  At least 3 trailing characters of the -g key's data
   -u, --user NAME  Account shown in the connect line and given --nopasswd;
                    with --pub_key_only, must have an authorized key before
                    password login is turned off (default: whoever ran sudo)
@@ -79,6 +92,8 @@ Default steps:
   verify         Check Tailscale SSH is on and print how to connect.
 
 --pub_key_only steps:
+  keys           Only with -k or -g: add that key to --user's
+                 ~/.ssh/authorized_keys, after showing its fingerprint.
   auth           Only if password/keyboard-interactive login is on: confirm
                  --user has a key, then add 05-pubkey-only.conf and reload
                  sshd. Already key-only: nothing changes.
@@ -127,6 +142,18 @@ tailscale_ssh_on() {
 
 auto_update_on() {
     [[ "$(tailscale debug prefs 2> /dev/null || true)" == *'"Apply": true'* ]]
+}
+
+# Prints --user's ~/.ssh/authorized_keys path.
+user_keys_file() {
+    echo "$(getent passwd "$ADMIN_USER" | cut -d: -f6)/.ssh/authorized_keys"
+}
+
+# Succeeds when $KEY_LINE's key data is already in --user's authorized_keys.
+key_authorized() {
+    local file
+    file="$(user_keys_file)"
+    [[ -f "$file" ]] && grep -qF "$(awk '{print $2}' <<< "$KEY_LINE")" "$file"
 }
 
 # Effective sshd config, scoped to --user arriving over the tailnet so any
@@ -277,6 +304,15 @@ step_check() {
         return
     fi
 
+    if [[ -n "$KEY_LINE" ]]; then
+        if key_authorized; then
+            print_info "keys: $(pubkey_description "$KEY_LINE") already authorized"
+        else
+            print_info "keys: would add $(pubkey_description "$KEY_LINE")"
+            CHANGES="1"
+        fi
+    fi
+
     local ports
     ports="$(sshd_value port | paste -sd, -)"
     print_info "sshd: unit $SSH_UNIT, port(s) $ports"
@@ -331,13 +367,35 @@ step_tailscale_ssh() {
     print_info "tailscale-ssh: enabled"
 }
 
+step_keys() {
+    local file dir
+    file="$(user_keys_file)"
+    dir="$(dirname "$file")"
+    print_info "keys: $(pubkey_description "$KEY_LINE")"
+    if key_authorized; then
+        print_info "keys: already in $file"
+        return
+    fi
+    if ! confirm "Add this key to $file?"; then
+        print_warn "keys: skipped, nothing changed"
+        return
+    fi
+
+    mkdir -p "$dir"
+    echo "$KEY_LINE" >> "$file"
+    chmod 700 "$dir"
+    chmod 600 "$file"
+    chown "$ADMIN_USER:" "$dir" "$file"
+    print_info "keys: added to $file"
+}
+
 step_auth() {
     if ! password_login_on; then
         print_info "auth: password login already off — sshd auth left untouched"
         return
     fi
     if [[ "$(sshd_value authenticationmethods)" != "any" ]]; then
-        print_warn "auth: AuthenticationMethods is customised (e.g. MFA) — left untouched"
+        print_warn "auth: AuthenticationMethods is customised (e.g. MFA) — left as is"
         return
     fi
     if [[ "$(sshd_value pubkeyauthentication)" != "yes" ]]; then
@@ -373,6 +431,7 @@ step_auth() {
     done
     if [[ -z "$found" ]]; then
         print_error "auth: no authorized key for $ADMIN_USER in: ${files[*]}"
+        print_hint "Pass -k <.pub file or key> or -g/-i to add one."
         exit 1
     fi
 
@@ -398,7 +457,7 @@ step_auth() {
     if password_login_on; then
         rm -f "$AUTH_DROPIN"
         reload_sshd
-        print_error "auth: an earlier sshd_config line still enables passwords — reverted"
+        print_error "auth: an earlier sshd_config line allows passwords — reverted"
         exit 1
     fi
     print_info "auth: password login off, sshd reloaded"
@@ -499,6 +558,9 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --pub_key_only) PUBKEY_ONLY="1"; shift ;;
         --nopasswd) NOPASSWD="1"; shift ;;
+        -k|--pubkey) PUBKEY="$2"; shift 2 ;;
+        -g|--github-user) GITHUB_USER="$2"; shift 2 ;;
+        -i|--key-id) KEY_ID="$2"; shift 2 ;;
         -u|--user) ADMIN_USER="$2"; shift 2 ;;
         -c|--check) CHECK_ONLY="1"; shift ;;
         -y|--yes) ASSUME_YES="1"; shift ;;
@@ -519,6 +581,27 @@ fi
 if [[ "$NOPASSWD" == "1" ]] && ! id "$ADMIN_USER" &> /dev/null; then
     print_error "--nopasswd: no such user: $ADMIN_USER"
     exit 1
+fi
+if [[ -n "$PUBKEY$GITHUB_USER" ]]; then
+    # Tailscale SSH authorises logins by the tailnet policy, never by keys
+    if [[ "$PUBKEY_ONLY" != "1" ]]; then
+        print_error "-k/-g only apply with --pub_key_only (Tailscale SSH needs no key)"
+        exit 1
+    fi
+    if [[ -n "$PUBKEY" && -n "$GITHUB_USER" ]]; then
+        print_error "Use -k or -g, not both"
+        exit 1
+    fi
+    if [[ -z "$ADMIN_USER" || "$ADMIN_USER" == "root" ]] ||
+        ! id "$ADMIN_USER" &> /dev/null; then
+        print_error "-k/-g need an existing non-root --user to authorize the key for"
+        exit 1
+    fi
+    if [[ -n "$GITHUB_USER" ]]; then
+        [[ -n "$KEY_ID" ]] || { print_error "-g needs -i to pick a key"; exit 1; }
+        PUBKEY="$(select_github_key "$GITHUB_USER" "$KEY_ID")" || exit 1
+    fi
+    KEY_LINE="$(resolve_pubkey "$PUBKEY")" || exit 1
 fi
 
 
@@ -555,6 +638,7 @@ step_check
 check_nopasswd
 
 if [[ "$PUBKEY_ONLY" == "1" ]]; then
+    [[ -n "$KEY_LINE" ]] && should_run "keys" && step_keys
     should_run "auth"     && step_auth
     should_run "listen"   && step_listen
     should_run "firewall" && step_firewall

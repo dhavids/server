@@ -4,20 +4,29 @@
 Makes SSH reachable over Tailscale on Windows without closing any existing path.
 
 .DESCRIPTION
-Windows counterpart of utils/sh/tailscale-ssh.sh --pub_key_only (Tailscale SSH
-has no Windows server, so Windows' own OpenSSH server is used). Installs
-Tailscale with winget and joins the tailnet if needed, turns on its auto-update,
-installs and starts OpenSSH Server, optionally authorizes one key from
-github.com/<user>.keys, turns password login off once --User has a key, allows
-SSH in from the tailnet, and checks sshd answers on the tailnet IP.
+Uses Windows' own OpenSSH server, since Tailscale SSH has no Windows server.
+Installs Tailscale with winget and joins the tailnet if needed, turns on its
+auto-update, installs and starts OpenSSH Server, authorizes one key (-PublicKey,
+or picked from github.com/<user>.keys), turns password login off once -User has
+a key, allows SSH in from the tailnet, and checks sshd answers on the tailnet IP.
 
-Only adds access: the existing OpenSSH firewall rule is left open unless
--TailnetOnly is given. Run from an elevated PowerShell; self-contained, so the
-file can be used without the rest of the repository.
+When this run installs OpenSSH Server, SSH is reachable from the tailnet only:
+the general firewall rule Windows creates with it is disabled (-KeepPublic
+keeps it). On a machine that already had SSH it only adds access: the existing
+OpenSSH firewall rule is left open unless -TailnetOnly is given. Run from an
+elevated PowerShell; self-contained, so the file can be used without the rest
+of the repository.
 
 .PARAMETER User
 Account shown in the connect line and given the GitHub key; password login is
 only turned off once it has a key (default: the account running this).
+
+.PARAMETER PublicKey
+Authorize this public key: a path to the client's .pub file, or the key line
+itself ("ssh-ed25519 AAAA... comment"). It is checked and its fingerprint shown
+for confirmation before it is added. Use instead of -GitHubUser/-KeyId. One of
+the two is required unless -User already has a key: Windows has no Tailscale
+SSH, so keys are the only way in.
 
 .PARAMETER GitHubUser
 Authorize the key from github.com/<GitHubUser>.keys that -KeyId picks.
@@ -26,8 +35,12 @@ Authorize the key from github.com/<GitHubUser>.keys that -KeyId picks.
 At least 3 trailing characters of the key's data, to pick one key.
 
 .PARAMETER TailnetOnly
-Also disable the default OpenSSH firewall rule, so SSH is reachable from the
-tailnet only.
+On a machine that already had SSH, also disable the default OpenSSH firewall
+rule, so SSH is reachable from the tailnet only. Fresh installs do this anyway.
+
+.PARAMETER KeepPublic
+When this run installs OpenSSH Server, keep the general firewall rule Windows
+creates with it, so SSH stays reachable from outside the tailnet too.
 
 .PARAMETER Check
 Report the current state and what would change, then exit.
@@ -52,13 +65,18 @@ powershell -ExecutionPolicy Bypass -File tailscale-ssh.ps1 -Check
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File tailscale-ssh.ps1 -GitHubUser me -KeyId AbC123
+
+.EXAMPLE
+powershell -ExecutionPolicy Bypass -File tailscale-ssh.ps1 -PublicKey .\id_ed25519.pub
 #>
 [CmdletBinding()]
 param(
     [string]$User = $env:USERNAME,
+    [string]$PublicKey = "",
     [string]$GitHubUser = "",
     [string]$KeyId = "",
     [switch]$TailnetOnly,
+    [switch]$KeepPublic,
     [switch]$Check,
     [switch]$Yes,
     [string[]]$Only = @(),
@@ -75,11 +93,14 @@ $SshdConfig = "$env:ProgramData\ssh\sshd_config"
 $AdminKeys = "$env:ProgramData\ssh\administrators_authorized_keys"
 $DefaultFwRule = "OpenSSH-Server-In-TCP"
 $TsFwRule = "OpenSSH-Tailscale-In-TCP"
+$KeyTypePattern = '^(ssh-(ed25519|rsa)|ecdsa-sha2-nistp\d+|sk-\S+@openssh\.com)$'
 $TailnetRanges = @("100.64.0.0/10", "fd7a:115c:a1e0::/48")
 
+$KeyLine = ""
 $TsIp = ""
 $TsName = ""
 $Changes = $false
+$FreshSshd = $false
 $Started = $false
 
 
@@ -94,12 +115,14 @@ Always first:
 Then (read-only) report what the steps below would change.
 
   sshd       Install OpenSSH Server unless present; start it automatically.
-  keys       Only with -GitHubUser: add the key -KeyId picks to -User's
-             authorized keys file (administrators_authorized_keys for admins).
+  keys       Only with -PublicKey or -GitHubUser: add that key (or the one
+             -KeyId picks) to -User's authorized keys file
+             (administrators_authorized_keys for admins).
   auth       Only if password login is on: confirm -User has a key, then put
              'PasswordAuthentication no' first in sshd_config, restart sshd.
-  firewall   Allow sshd's port in from tailnet addresses. With -TailnetOnly,
-             also disable the default OpenSSH rule.
+  firewall   Allow sshd's port in from tailnet addresses. Also disable the
+             default OpenSSH rule when this run installed sshd (unless
+             -KeepPublic), or with -TailnetOnly.
   verify     Check sshd answers on the tailnet IP and print how to connect.
 "@
 }
@@ -124,6 +147,13 @@ function Test-ShouldRun([string]$Step) {
         return $script:Started
     }
     return -not ($Skip -contains $Step)
+}
+
+# Succeeds when the auth step is due to run, without touching -Start's state.
+function Test-AuthDue {
+    if ($Only.Count -gt 0) { return $Only -contains "auth" }
+    if ($Start) { return $Start -notin @("firewall", "verify") }
+    return -not ($Skip -contains "auth")
 }
 
 function Confirm-Change([string]$Prompt) {
@@ -197,6 +227,97 @@ function Get-KeyFile {
 function Test-HasKey([string]$File) {
     if (-not (Test-Path $File)) { return $false }
     return [bool](Get-Content $File | Where-Object { $_ -match '^\s*[^#\s]' })
+}
+
+# Succeeds when -User already has a key. Before OpenSSH is installed there
+# is no sshd_config yet; its default sends admins to administrators_authorized_keys.
+function Test-UserHasKey {
+    if (-not (Test-Path $SshdConfig) -and (Test-UserIsAdmin)) {
+        return Test-HasKey $AdminKeys
+    }
+    return Test-HasKey (Get-KeyFile)
+}
+
+# Returns -PublicKey as one checked key line: read from the file when it
+# names one, else taken as the key text itself.
+function Resolve-PublicKey {
+    $text = $PublicKey
+    $from = "-PublicKey"
+    if (Test-Path -LiteralPath $PublicKey -PathType Leaf) {
+        $from = $PublicKey
+        $content = Get-Content -LiteralPath $PublicKey -Raw
+        if ($content -match 'PRIVATE KEY') {
+            Stop-Script "$PublicKey is a private key - pass the .pub file next to it"
+        }
+        $text = ($content -split "`n" | Where-Object { $_ -match '^\s*[^#\s]' } |
+            Select-Object -First 1)
+    }
+    $line = "$text".Trim()
+    $parts = $line -split '\s+'
+    # A single word that looks like a path is a mistyped file, not a key
+    if ($from -eq "-PublicKey" -and $parts.Count -eq 1 -and $line -match '\.pub$|[\\/]') {
+        Stop-Script "-PublicKey: no such file: $PublicKey"
+    }
+    if ($parts.Count -lt 2 -or $parts[0] -notmatch $KeyTypePattern) {
+        Stop-Script "$from is not a public key line ('ssh-ed25519 AAAA... me@pc')"
+    }
+    # The key data names its own type; a mismatch means it was cut or mangled
+    try {
+        $blob = [Convert]::FromBase64String($parts[1])
+        $len = ([int]$blob[0] -shl 24) + ([int]$blob[1] -shl 16) +
+            ([int]$blob[2] -shl 8) + [int]$blob[3]
+        $inner = [Text.Encoding]::ASCII.GetString($blob, 4, $len)
+    } catch {
+        Stop-Script "$from has unreadable key data - copy the whole line"
+    }
+    if ($inner -ne $parts[0]) {
+        Stop-Script ("$from key data says '$inner', not '$($parts[0])' - " +
+            "copy the whole line")
+    }
+    return $line
+}
+
+# Describes a key line by type, SHA256:<base64> fingerprint and comment.
+function Get-KeyDescription([string]$Line) {
+    $parts = $Line -split '\s+', 3
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $hash = $sha.ComputeHash([Convert]::FromBase64String($parts[1]))
+    $fp = "SHA256:" + [Convert]::ToBase64String($hash).TrimEnd('=')
+    $comment = ""
+    if ($parts.Count -gt 2) { $comment = " ($($parts[2]))" }
+    return "$($parts[0]) $fp$comment"
+}
+
+# Names the key to add, for prompts and reports.
+function Get-KeySource {
+    if ($KeyLine) { return "key $(Get-KeyDescription $KeyLine)" }
+    return "the github.com/$GitHubUser key ...$KeyId"
+}
+
+# Returns the single key line from github.com/<GitHubUser>.keys that -KeyId
+# picks.
+function Get-GitHubKey {
+    if ($KeyId.Length -lt 3) { Stop-Script "keys: -KeyId needs at least 3 characters" }
+    [Net.ServicePointManager]::SecurityProtocol =
+        [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $keys = (Invoke-RestMethod "https://github.com/$GitHubUser.keys") -split "`n" |
+        Where-Object { $_.Trim() }
+    if (-not $keys) { Stop-Script "keys: github.com/$GitHubUser.keys has no keys" }
+
+    # Case-sensitive first, then case-insensitive
+    $picked = @($keys | Where-Object { ($_ -split ' ')[1].EndsWith($KeyId) })
+    if ($picked.Count -eq 0) {
+        $picked = @($keys | Where-Object { ($_ -split ' ')[1] -like "*$KeyId" })
+    }
+    if ($picked.Count -ne 1) {
+        $tails = $keys | ForEach-Object {
+            $d = ($_ -split ' ')[1]
+            "..." + $d.Substring($d.Length - 8)
+        }
+        Write-Hint ($tails -join ", ")
+        Stop-Script "keys: '$KeyId' matches $($picked.Count) keys, need exactly 1"
+    }
+    return $picked[0].Trim()
 }
 
 function Get-SshdExe {
@@ -284,6 +405,11 @@ function Invoke-StepCheck {
     $svc = Get-Service sshd -ErrorAction SilentlyContinue
     if (-not $svc) {
         Write-Info "sshd: not installed - would install OpenSSH Server"
+        if ($KeepPublic) {
+            Write-Info "firewall: would keep Windows' general SSH rule (-KeepPublic)"
+        } else {
+            Write-Info "firewall: would keep SSH tailnet-only (-KeepPublic widens it)"
+        }
         $script:Changes = $true
     } elseif ($svc.Status -ne "Running" -or $svc.StartType -ne "Automatic") {
         Write-Info "sshd: $($svc.Status), $($svc.StartType) - would start it, automatic"
@@ -296,11 +422,11 @@ function Invoke-StepCheck {
         $file = Get-KeyFile
         if (Test-HasKey $file) {
             Write-Info "keys: $User has a key in $file"
-        } elseif ($GitHubUser) {
-            Write-Info "keys: would add a github.com/$GitHubUser key to $file"
+        } elseif ($PublicKey -or $GitHubUser) {
+            Write-Info "keys: would add $(Get-KeySource) to $file"
             $script:Changes = $true
         } else {
-            Write-Info "keys: none for $User in $file (-GitHubUser adds one)"
+            Write-Info "keys: none for $User in $file (-PublicKey/-GitHubUser adds one)"
         }
     }
 
@@ -331,7 +457,9 @@ function Invoke-StepCheck {
 function Invoke-StepSshd {
     $svc = Get-Service sshd -ErrorAction SilentlyContinue
     if (-not $svc) {
-        if (-not (Confirm-Change "Install OpenSSH Server (Windows capability)?")) {
+        $reach = "tailnet only"
+        if ($KeepPublic) { $reach = "tailnet and any network (-KeepPublic)" }
+        if (-not (Confirm-Change "Install OpenSSH Server? Reachable from: $reach")) {
             Stop-Script "sshd: skipped - the later steps need it"
         }
         $cap = Get-WindowsCapability -Online -Name "OpenSSH.Server*" |
@@ -340,6 +468,7 @@ function Invoke-StepSshd {
         Write-Info "sshd: installing $($cap.Name) (can take a few minutes)"
         Add-WindowsCapability -Online -Name $cap.Name | Out-Null
         $svc = Get-Service sshd
+        $script:FreshSshd = $true
     } else {
         Write-Info "sshd: already installed"
     }
@@ -347,7 +476,7 @@ function Invoke-StepSshd {
         Set-Service sshd -StartupType Automatic
         Write-Info "sshd: set to start automatically"
     }
-    # The first start also writes sshd_config and the host keys.
+    # The first start also writes sshd_config and the host keys
     if ($svc.Status -ne "Running") {
         Start-Service sshd
         Write-Info "sshd: started"
@@ -355,35 +484,16 @@ function Invoke-StepSshd {
 }
 
 function Invoke-StepKeys {
-    if ($KeyId.Length -lt 3) { Stop-Script "keys: -KeyId needs at least 3 characters" }
-    [Net.ServicePointManager]::SecurityProtocol =
-        [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    $keys = (Invoke-RestMethod "https://github.com/$GitHubUser.keys") -split "`n" |
-        Where-Object { $_.Trim() }
-    if (-not $keys) { Stop-Script "keys: github.com/$GitHubUser.keys has no keys" }
-
-    # Case-sensitive first, then case-insensitive, like utils/sh/github_keys.sh.
-    $picked = @($keys | Where-Object { ($_ -split ' ')[1].EndsWith($KeyId) })
-    if ($picked.Count -eq 0) {
-        $picked = @($keys | Where-Object { ($_ -split ' ')[1] -like "*$KeyId" })
-    }
-    if ($picked.Count -ne 1) {
-        $tails = $keys | ForEach-Object {
-            $d = ($_ -split ' ')[1]
-            "..." + $d.Substring($d.Length - 8)
-        }
-        Write-Hint ($tails -join ", ")
-        Stop-Script "keys: '$KeyId' matches $($picked.Count) keys, need exactly 1"
-    }
-    $key = $picked[0].Trim()
-    $data = ($key -split ' ')[1]
+    if ($KeyLine) { $key = $KeyLine } else { $key = Get-GitHubKey }
+    $data = ($key -split '\s+')[1]
+    Write-Info "keys: $(Get-KeyDescription $key)"
 
     $file = Get-KeyFile
     if ((Test-Path $file) -and (Select-String -Path $file -SimpleMatch $data -Quiet)) {
         Write-Info "keys: key already in $file"
         return
     }
-    if (-not (Confirm-Change "Add the github.com/$GitHubUser key ...$KeyId to $file?")) {
+    if (-not (Confirm-Change "Add this key to $file?")) {
         Write-Warn "keys: skipped, nothing changed"
         return
     }
@@ -393,7 +503,7 @@ function Invoke-StepKeys {
         $text = "`r`n$text"
     }
     [IO.File]::AppendAllText($file, $text, [Text.Encoding]::ASCII)
-    # sshd ignores this file unless only Administrators and SYSTEM can access it.
+    # sshd ignores this file unless only Administrators and SYSTEM can access it
     if ($file -eq $AdminKeys) {
         icacls $file /inheritance:r /grant "*S-1-5-32-544:F" /grant "*S-1-5-18:F" |
             Out-Null
@@ -408,7 +518,8 @@ function Invoke-StepAuth {
     }
     $file = Get-KeyFile
     if (-not (Test-HasKey $file)) {
-        Stop-Script "auth: no key for $User in $file - pass -GitHubUser/-KeyId or add one"
+        Stop-Script ("auth: no key for $User in $file - pass -PublicKey or " +
+            "-GitHubUser/-KeyId, or add one")
     }
 
     $prompt = "Turn password login off? First confirm $User logs in with a key from"
@@ -445,6 +556,13 @@ function Invoke-StepFirewall {
 
     $default = Get-NetFirewallRule -Name $DefaultFwRule -ErrorAction SilentlyContinue
     if (-not $default -or $default.Enabled -ne "True") { return }
+    # This run opened that rule by installing sshd, so there is nothing to keep
+    if ($FreshSshd -and -not $KeepPublic) {
+        Disable-NetFirewallRule -Name $DefaultFwRule
+        Write-Info "firewall: $DefaultFwRule (added by the OpenSSH install) disabled"
+        Write-Info "firewall: SSH is reachable from the tailnet only"
+        return
+    }
     if (-not $TailnetOnly) {
         Write-Info "firewall: $DefaultFwRule left open (-TailnetOnly closes it)"
         return
@@ -500,6 +618,19 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 }
 try { Get-UserSid | Out-Null } catch { Stop-Script "No such user: $User" }
 if ($GitHubUser -and -not $KeyId) { Stop-Script "-GitHubUser needs -KeyId to pick a key" }
+if ($PublicKey -and $GitHubUser) { Stop-Script "Use -PublicKey or -GitHubUser, not both" }
+if ($TailnetOnly -and $KeepPublic) {
+    Stop-Script "Use -TailnetOnly or -KeepPublic, not both"
+}
+if ($PublicKey) { $KeyLine = Resolve-PublicKey }
+# Windows has no Tailscale SSH, so without a key nobody could log in
+if (-not $Check -and -not $PublicKey -and -not $GitHubUser -and (Test-AuthDue) -and
+    -not (Test-UserHasKey)) {
+    Write-Err "A key is required: Windows has no Tailscale SSH, so only keys can log in."
+    Write-Hint ("Pass -PublicKey <.pub file or key line>, " +
+        "or -GitHubUser <user> -KeyId <chars>.")
+    exit 1
+}
 
 if ($Check) {
     if (-not (Find-Tailnet)) {
@@ -525,7 +656,7 @@ if (-not (Find-Tailnet)) {
 Invoke-StepCheck
 
 if (Test-ShouldRun "sshd") { Invoke-StepSshd }
-if ($GitHubUser -and (Test-ShouldRun "keys")) { Invoke-StepKeys }
+if (($PublicKey -or $GitHubUser) -and (Test-ShouldRun "keys")) { Invoke-StepKeys }
 if (Test-ShouldRun "auth") { Invoke-StepAuth }
 if (Test-ShouldRun "firewall") { Invoke-StepFirewall }
 if (Test-ShouldRun "verify") { Invoke-StepVerify }

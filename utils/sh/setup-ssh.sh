@@ -43,8 +43,9 @@ Optional:
   --next PATH             Script to point to in the final message
                           (default: setup.sh)
   -k, --pubkey VALUE      A public key's file path, or its literal content,
-                          to authorize for -u. Without this, add a key to
-                          its authorized_keys manually before continuing —
+                          to authorize for -u; it is checked and its
+                          fingerprint shown. Without this, add a key to its
+                          authorized_keys manually before continuing —
                           harden.sh's ssh-harden step disables password login.
   -g, --github-user NAME  Fetch candidate keys from github.com/NAME.keys
                           instead of -k. GitHub strips comments from this
@@ -143,11 +144,8 @@ step_create_user() {
 
     local key_content=""
     if [ -n "$PUBKEY" ]; then
-        if [ -f "$PUBKEY" ]; then
-            key_content="$(cat "$PUBKEY")"
-        else
-            key_content="$PUBKEY"
-        fi
+        key_content="$(resolve_pubkey "$PUBKEY")" || exit 1
+        print_info "Key: $(pubkey_description "$key_content")"
         if ! grep -qxF "$key_content" "$ssh_dir/authorized_keys"; then
             echo "$key_content" >> "$ssh_dir/authorized_keys"
             print_info "Authorized key added for $ADMIN_USER"
@@ -165,7 +163,8 @@ step_create_user() {
     if [ -n "$key_content" ] && grep -qxF "$key_content" "$ssh_dir/authorized_keys"; then
         print_info "Key authorized for $ADMIN_USER in $ssh_dir/authorized_keys"
     elif should_run "harden"; then
-        print_error "No key authorized for $ADMIN_USER. harden runs next and disables password login."
+        print_error "No key authorized for $ADMIN_USER."
+        print_error "harden runs next and disables password login."
         print_error "Authorize a working key first, or run with --only create-user."
         exit 1
     else
@@ -220,7 +219,8 @@ fi
 # Already hardened means setup-ssh already ran to completion. Refuse
 # unless --force, regardless of which user/session is re-running it.
 if [ -f "$HARDENED_MARKER" ] && [ -z "$FORCE" ]; then
-    print_info "setup-ssh.sh already run for $ADMIN_USER. SSH in and run ~/server/$NEXT_SCRIPT."
+    print_info "setup-ssh.sh already run for $ADMIN_USER."
+    print_info "SSH in and run ~/server/$NEXT_SCRIPT."
     print_info "Pass --force to redo it."
     exit 0
 fi

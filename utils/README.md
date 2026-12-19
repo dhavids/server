@@ -35,8 +35,16 @@ sudo bash utils/sh/tailscale-ssh.sh           # apply, prompting before each cha
 By default it turns on Tailscale SSH: logins are authorised by the
 tailnet's SSH policy, which needs an `ssh` rule covering the machine, and
 no key is needed on it. `--pub_key_only` uses the machine's own sshd over
-the tailnet instead and turns password login off. `--nopasswd` also lets
-`--user` use sudo without a password; it runs last, after SSH is set up.
+the tailnet instead and turns password login off, so `--user` needs a key:
+add one with `-k <.pub file or key line>` or `-g <github-user> -i
+<last-chars>`. The key is checked and its fingerprint shown before it is
+added; `-k`/`-g` are refused without `--pub_key_only`. `--nopasswd` also
+lets `--user` use sudo without a password; it runs last, after SSH is set
+up.
+
+```bash
+sudo bash utils/sh/tailscale-ssh.sh --pub_key_only -k ~/.ssh/id_ed25519.pub
+```
 
 ### Requirements
 

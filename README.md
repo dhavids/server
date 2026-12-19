@@ -61,7 +61,8 @@ By default it enables Tailscale SSH, so logins are authorised by your
 tailnet's SSH policy and no key is needed on the machine; the policy must
 have an `ssh` rule covering it. `--pub_key_only` uses the machine's own
 SSH server over the tailnet instead, and turns off password login if it
-is still on.
+is still on; give it your key with `-k <.pub file or key line>` or
+`-g <github-user> -i <last-chars>` (checked, fingerprint shown first).
 
 Both modes end by printing the `ssh` command to use. See `--help` for
 options.
