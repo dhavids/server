@@ -47,8 +47,9 @@ command:
 1. **Setup** installs Tailscale, joins the tailnet (open the login URL it
    prints) and installs OpenSSH Server, then stops with `Setup done`.
 2. **Restart Windows**: OpenSSH only finishes installing after it.
-3. **Configure** adds the key, turns password login off, allows SSH from
-   the tailnet only, and prints the `ssh` command to connect with.
+3. **Configure** limits SSH to the tailnet first, then adds the key,
+   turns password login off, and prints the `ssh` command to connect
+   with.
 
 Before you let it turn password login off, check from another device
 that `ssh <you>@<this-pc>` logs in with the key.

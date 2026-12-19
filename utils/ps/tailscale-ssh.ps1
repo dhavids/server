@@ -119,14 +119,15 @@ Then (read-only) report what the steps below would change.
 
   sshd       Install OpenSSH Server unless present, then stop for the restart it
              needs (run again after it); start it automatically.
+  firewall   Allow sshd's port in from tailnet addresses. Also disable the
+             default OpenSSH rule when this script installed sshd (unless
+             -KeepPublic), or with -TailnetOnly. Runs before keys and auth,
+             so sshd is never open to all networks with passwords on.
   keys       Only with -PublicKey or -GitHubUser: add that key (or the one
              -KeyId picks) to -User's authorized keys file
              (administrators_authorized_keys for admins).
   auth       Only if password login is on: confirm -User has a key, then put
              'PasswordAuthentication no' first in sshd_config, restart sshd.
-  firewall   Allow sshd's port in from tailnet addresses. Also disable the
-             default OpenSSH rule when this script installed sshd (unless
-             -KeepPublic), or with -TailnetOnly.
   verify     Check sshd answers on the tailnet IP and print how to connect.
 "@
 }
@@ -422,25 +423,6 @@ function Invoke-StepCheck {
         Write-Info "sshd: running, port $(Get-SshdSetting 'Port' '22')"
     }
 
-    if ($svc) {
-        $file = Get-KeyFile
-        if (Test-HasKey $file) {
-            Write-Info "keys: $User has a key in $file"
-        } elseif ($PublicKey -or $GitHubUser) {
-            Write-Info "keys: would add $(Get-KeySource) to $file"
-            $script:Changes = $true
-        } else {
-            Write-Info "keys: none for $User in $file (-PublicKey/-GitHubUser adds one)"
-        }
-    }
-
-    if (Test-PasswordLoginOn) {
-        Write-Info "auth: password login is ON - would turn it off once $User has a key"
-        $script:Changes = $true
-    } else {
-        Write-Info "auth: already key-only - no change"
-    }
-
     if (-not (Get-NetFirewallRule -Name $TsFwRule -ErrorAction SilentlyContinue)) {
         Write-Info "firewall: would allow SSH in from the tailnet ($TsFwRule)"
         $script:Changes = $true
@@ -458,6 +440,25 @@ function Invoke-StepCheck {
         } else {
             Write-Info "firewall: $DefaultFwRule stays open as is"
         }
+    }
+
+    if ($svc) {
+        $file = Get-KeyFile
+        if (Test-HasKey $file) {
+            Write-Info "keys: $User has a key in $file"
+        } elseif ($PublicKey -or $GitHubUser) {
+            Write-Info "keys: would add $(Get-KeySource) to $file"
+            $script:Changes = $true
+        } else {
+            Write-Info "keys: none for $User in $file (-PublicKey/-GitHubUser adds one)"
+        }
+    }
+
+    if (Test-PasswordLoginOn) {
+        Write-Info "auth: password login is ON - would turn it off once $User has a key"
+        $script:Changes = $true
+    } else {
+        Write-Info "auth: already key-only - no change"
     }
 }
 
@@ -577,16 +578,21 @@ function Invoke-StepFirewall {
         Write-Info "firewall: SSH allowed in on port $port from the tailnet"
     }
 
-    Remove-Item $FreshMark -ErrorAction SilentlyContinue
+    # The marker goes only once the rule is handled, so a failed run retries it
     $default = Get-NetFirewallRule -Name $DefaultFwRule -ErrorAction SilentlyContinue
-    if (-not $default -or $default.Enabled -ne "True") { return }
+    if (-not $default -or $default.Enabled -ne "True") {
+        Remove-Item $FreshMark -ErrorAction SilentlyContinue
+        return
+    }
     # This script opened that rule by installing sshd, so there is nothing to keep
     if ($FreshSshd -and -not $KeepPublic) {
         Disable-NetFirewallRule -Name $DefaultFwRule
+        Remove-Item $FreshMark -ErrorAction SilentlyContinue
         Write-Info "firewall: $DefaultFwRule (added by the OpenSSH install) disabled"
         Write-Info "firewall: SSH is reachable from the tailnet only"
         return
     }
+    Remove-Item $FreshMark -ErrorAction SilentlyContinue
     if (-not $TailnetOnly) {
         Write-Info "firewall: $DefaultFwRule left open (-TailnetOnly closes it)"
         return
@@ -680,9 +686,9 @@ if (-not (Find-Tailnet)) {
 Invoke-StepCheck
 
 if (Test-ShouldRun "sshd") { Invoke-StepSshd }
+if (Test-ShouldRun "firewall") { Invoke-StepFirewall }
 if (($PublicKey -or $GitHubUser) -and (Test-ShouldRun "keys")) { Invoke-StepKeys }
 if (Test-ShouldRun "auth") { Invoke-StepAuth }
-if (Test-ShouldRun "firewall") { Invoke-StepFirewall }
 if (Test-ShouldRun "verify") { Invoke-StepVerify }
 
 Write-Info "Done"
