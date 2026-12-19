@@ -71,7 +71,6 @@ Always first:
   install        Install Tailscale, unless already installed.
   join           'tailscale up' unless already joined, then turn on
                  Tailscale auto-update.
-  nopasswd       Only with --nopasswd: let --user sudo without a password.
 
 Then (read-only) report what the steps below would change.
 
@@ -89,6 +88,9 @@ Default steps:
   firewall       Only if ufw is active: allow each sshd port in on the
                  Tailscale interface. Inactive ufw stays inactive.
   verify         Check sshd answers on the tailnet IP and print how to connect.
+
+Always last:
+  nopasswd       Only with --nopasswd: let --user sudo without a password.
 STEPS
 }
 
@@ -253,14 +255,6 @@ step_check() {
     else
         print_info "auto-update: off — the join step turns it on"
     fi
-    if [[ "$NOPASSWD" == "1" ]]; then
-        if [[ -f "/etc/sudoers.d/$ADMIN_USER" ]]; then
-            print_info "nopasswd: already set for $ADMIN_USER"
-        else
-            print_info "nopasswd: would let $ADMIN_USER sudo without a password"
-            CHANGES="1"
-        fi
-    fi
 
     if [[ "$PUBKEY_ONLY" != "1" ]]; then
         if tailscale_ssh_on; then
@@ -309,6 +303,17 @@ step_check() {
     fi
     if [[ "$(iptables -S INPUT 2> /dev/null || true)" == "-P INPUT DROP"* ]]; then
         print_warn "iptables INPUT policy is DROP outside ufw — not touched here"
+    fi
+}
+
+# Reported after step_check, in the order the steps run.
+check_nopasswd() {
+    [[ "$NOPASSWD" == "1" ]] || return 0
+    if [[ -f "/etc/sudoers.d/$ADMIN_USER" ]]; then
+        print_info "nopasswd: already set for $ADMIN_USER"
+    else
+        print_info "nopasswd: would let $ADMIN_USER sudo without a password"
+        CHANGES="1"
     fi
 }
 
@@ -511,6 +516,10 @@ if [[ "$NOPASSWD" == "1" && ( -z "$ADMIN_USER" || "$ADMIN_USER" == "root" ) ]]; 
     print_error "--nopasswd needs a non-root account: run via sudo, or pass --user NAME"
     exit 1
 fi
+if [[ "$NOPASSWD" == "1" ]] && ! id "$ADMIN_USER" &> /dev/null; then
+    print_error "--nopasswd: no such user: $ADMIN_USER"
+    exit 1
+fi
 
 
 # Run
@@ -522,6 +531,7 @@ if [[ "$CHECK_ONLY" == "1" ]]; then
         exit 0
     fi
     step_check
+    check_nopasswd
     if [[ "$CHANGES" == "1" ]]; then
         print_info "Changes needed — re-run without --check"
         exit 0
@@ -537,12 +547,12 @@ fi
 
 should_run "install" && step_install
 should_run "join" && step_join
-[[ "$NOPASSWD" == "1" ]] && should_run "nopasswd" && step_nopasswd
 if ! detect; then
     print_error "Not joined to a tailnet — run without skipping install/join"
     exit 1
 fi
 step_check
+check_nopasswd
 
 if [[ "$PUBKEY_ONLY" == "1" ]]; then
     should_run "auth"     && step_auth
@@ -552,5 +562,13 @@ else
     should_run "tailscale-ssh" && step_tailscale_ssh
 fi
 should_run "verify" && step_verify
+
+# SSH is already set up by now, so a failure here only costs passwordless sudo.
+if [[ "$NOPASSWD" == "1" ]] && should_run "nopasswd"; then
+    step_nopasswd || {
+        print_error "nopasswd: not set for $ADMIN_USER — SSH setup above is complete"
+        exit 1
+    }
+fi
 
 print_info "Done"
