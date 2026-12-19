@@ -507,6 +507,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 require_root || { usage; exit 1; }
+if [[ "$NOPASSWD" == "1" && ( -z "$ADMIN_USER" || "$ADMIN_USER" == "root" ) ]]; then
+    print_error "--nopasswd needs a non-root account: run via sudo, or pass --user NAME"
+    exit 1
+fi
 
 
 # Run
