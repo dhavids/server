@@ -93,8 +93,8 @@ print_finalize_cmd() {
     cat << CMD
 On the client, run:
 
-bash guac/client.sh --vps-ssh-host $VPS_PUBLIC_HOST --vps-bind-host $VPS_BIND_HOST \
-    --vps-user host-$NAME --port $PORT
+bash guac/client.sh --relay-host $VPS_PUBLIC_HOST --bind-host $VPS_BIND_HOST \\
+    --relay-user host-$NAME --port $PORT
 CMD
 }
 
@@ -419,7 +419,7 @@ else
     EXTRA_PARAMS=""
 fi
 PGPASSWORD="$POSTGRES_PASSWORD" docker compose -f "$SCRIPT_DIR/docker-compose.yml" --env-file "$ENV_FILE" \
-    exec -T postgres psql -v ON_ERROR_STOP=1 -U guacamole_user -d guacamole_db \
+    exec -T postgres psql -q -v ON_ERROR_STOP=1 -U guacamole_user -d guacamole_db \
     -v name="$NAME" -v host="$VPS_HOST" -v port="$PORT" -v protocol="$PROTOCOL" \
     -v vncpass="$VNC_PASSWORD" -v rdpuser="$RDP_USER" -v rdppass="$RDP_PASSWORD" << SQL
 WITH new_conn AS (

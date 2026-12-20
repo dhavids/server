@@ -135,10 +135,10 @@ Then (read-only) report what the steps below would change.
 
 # Helpers
 
-function Write-Info([string]$Msg) { Write-Host "[info] $Msg" }
-function Write-Warn([string]$Msg) { Write-Host "[warn] $Msg" -ForegroundColor Yellow }
-function Write-Hint([string]$Msg) { Write-Host "[hint] $Msg" -ForegroundColor Cyan }
-function Write-Err([string]$Msg) { Write-Host "[error] $Msg" -ForegroundColor Red }
+function Write-Info([string]$Msg) { Write-Host "[INFO] $Msg" }
+function Write-Warn([string]$Msg) { Write-Host "[WARN] $Msg" -ForegroundColor Yellow }
+function Write-Hint([string]$Msg) { Write-Host "[HINT] $Msg" -ForegroundColor Cyan }
+function Write-Err([string]$Msg) { Write-Host "[ERROR] $Msg" -ForegroundColor Red }
 
 function Stop-Script([string]$Msg) {
     Write-Err $Msg
