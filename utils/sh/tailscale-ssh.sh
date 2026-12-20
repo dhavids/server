@@ -4,7 +4,9 @@
 # auto-update, then by default enables Tailscale SSH, so logins are
 # authorised by the tailnet's SSH policy and need no key on the box.
 # --pub_key_only instead exposes the box's own sshd over the tailnet with
-# key-only login. Never enables or tightens ufw, never removes sshd
+# key-only login. On a box that got Tailscale from here and had no SSH
+# key set up, Tailscale SSH replaces sshd's password login, which is turned
+# off. Never enables or tightens ufw, never removes sshd
 # listen/port/user config, never restarts sshd (reload only, so open
 # sessions stay up). See --help and --list-steps.
 set -euo pipefail
@@ -17,6 +19,9 @@ source "$SCRIPT_DIR/github_keys.sh"
 readonly AUTH_DROPIN="/etc/ssh/sshd_config.d/05-pubkey-only.conf"
 readonly LISTEN_DROPIN="/etc/ssh/sshd_config.d/06-tailscale-listen.conf"
 readonly SYSCTL_DROPIN="/etc/sysctl.d/60-tailscale-ssh.conf"
+# Left by the install step when Tailscale was missing, kept until the
+# password-off step is done, so a re-run after a failure still knows
+readonly FRESH_MARKER="/var/lib/tailscale-ssh/fresh"
 
 ADMIN_USER="${SUDO_USER:-}"
 ASSUME_YES="0"
@@ -89,6 +94,10 @@ Then (read-only) report what the steps below would change.
 
 Default steps:
   tailscale-ssh  'tailscale set --ssh', unless already on.
+  password-off   Only if this script installed Tailscale, --user has no
+                 SSH key and sshd allows password login: add
+                 05-pubkey-only.conf and reload sshd, leaving Tailscale
+                 SSH as the way in.
   verify         Check Tailscale SSH is on and print how to connect.
 
 --pub_key_only steps:
@@ -147,6 +156,13 @@ auto_update_on() {
 # Prints --user's ~/.ssh/authorized_keys path.
 user_keys_file() {
     echo "$(getent passwd "$ADMIN_USER" | cut -d: -f6)/.ssh/authorized_keys"
+}
+
+# Succeeds when --user's authorized_keys holds at least one key.
+user_has_keys() {
+    local file
+    file="$(user_keys_file)"
+    [[ -f "$file" ]] && grep -qvE '^[[:space:]]*(#|$)' "$file"
 }
 
 # Succeeds when $KEY_LINE's key data is already in --user's authorized_keys.
@@ -251,6 +267,10 @@ detect() {
 # Steps
 
 step_install() {
+    if ! command -v tailscale &> /dev/null; then
+        mkdir -p "$(dirname "$FRESH_MARKER")"
+        touch "$FRESH_MARKER"
+    fi
     bash "$SCRIPT_DIR/install-req.sh" tailscale
 }
 
@@ -301,7 +321,11 @@ step_check() {
         fi
         local auth="password login on"
         password_login_on || auth="key-only"
-        print_info "sshd: left as is — port(s) $(sshd_value port | paste -sd, -), $auth"
+        print_info "sshd: port(s) $(sshd_value port | paste -sd, -), $auth"
+        if [[ -f "$FRESH_MARKER" ]] && password_login_on && ! user_has_keys; then
+            print_info "password-off: fresh box, no key — would turn password login off"
+            CHANGES="1"
+        fi
         if ! listen_reachable; then
             print_info "sshd: bound to $(sshd_value listenaddress | paste -sd' ' -) only"
             print_info "sshd: not on the tailnet IP (--pub_key_only adds it)"
@@ -370,6 +394,44 @@ step_tailscale_ssh() {
         || { print_warn "tailscale-ssh: skipped, nothing changed"; return; }
     tailscale set --ssh
     print_info "tailscale-ssh: enabled"
+}
+
+# A box that got Tailscale from here with no SSH key never used sshd on
+# purpose: once Tailscale SSH is on, its password login only adds exposure.
+step_password_off() {
+    [[ -f "$FRESH_MARKER" ]] || return 0
+    if [[ -z "$SSHD_CONF" ]] || ! password_login_on; then
+        rm -f "$FRESH_MARKER"
+        return
+    fi
+    if [[ -z "$ADMIN_USER" ]] || user_has_keys; then
+        print_info "password-off: ${ADMIN_USER:-root} has SSH set up — sshd left as is"
+        rm -f "$FRESH_MARKER"
+        return
+    fi
+    if ! tailscale_ssh_on; then
+        print_warn "password-off: Tailscale SSH is off — password login left on"
+        return
+    fi
+    confirm "Turn sshd password login off? Tailscale SSH stays the way in." \
+        || { print_warn "password-off: skipped, nothing changed"; return; }
+
+    {
+        echo "PasswordAuthentication no"
+        echo "KbdInteractiveAuthentication no"
+    } > "$AUTH_DROPIN"
+    reload_sshd || { rm -f "$AUTH_DROPIN"; exit 1; }
+    # An earlier line in sshd_config (first match wins) can still win
+    SSHD_CONF="$(sshd_effective)"
+    if password_login_on; then
+        rm -f "$AUTH_DROPIN"
+        reload_sshd
+        print_warn "password-off: an earlier sshd_config line allows passwords"
+        print_warn "password-off: reverted, password login left on"
+        return
+    fi
+    rm -f "$FRESH_MARKER"
+    print_info "password-off: sshd password login off — log in with Tailscale SSH"
 }
 
 step_keys() {
@@ -523,7 +585,7 @@ step_firewall() {
 }
 
 step_verify() {
-    local port ports=""
+    local port ports="" banner
     if [[ "$PUBKEY_ONLY" != "1" ]] && tailscale_ssh_on; then
         print_info "verify: Tailscale SSH is on"
         print_hint "Logins need an 'ssh' rule in the tailnet policy covering this box"
@@ -540,8 +602,9 @@ step_verify() {
 
     # Each sshd port counts only if it answers with an SSH banner.
     while IFS= read -r port; do
-        if timeout 5 bash -c "exec 3<>/dev/tcp/$TS_IP/$port && head -c 7 <&3" \
-            2> /dev/null | grep -q "^SSH-"; then
+        banner="$(timeout 5 bash -c \
+            "exec 3<>/dev/tcp/$TS_IP/$port && head -c 7 <&3" 2> /dev/null || true)"
+        if [[ "$banner" == SSH-* ]]; then
             print_info "verify: sshd answers on $TS_IP:$port"
             ports+="$port"$'\n'
         else
@@ -649,6 +712,7 @@ if [[ "$PUBKEY_ONLY" == "1" ]]; then
     should_run "firewall" && step_firewall
 else
     should_run "tailscale-ssh" && step_tailscale_ssh
+    should_run "password-off"  && step_password_off
 fi
 should_run "verify" && step_verify
 

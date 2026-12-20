@@ -15,10 +15,11 @@
 #   3. The default run: installs that protocol's server (x11vnc or xrdp)
 #      if missing, and a systemd service that keeps a reverse tunnel
 #      open, forwarding its port to the port guac/add-host.sh assigned on
-#      the VPS. Needs --vps-ssh-host, --vps-bind-host, --vps-user, and
-#      --port from that script's output. Reads the protocol phase 1
-#      recorded — not asked again, so it can't drift from what was
-#      actually checked/keyed.
+#      the relay. Needs --relay-host, --bind-host, --relay-user, and
+#      --port from that script's output. With --mode cloudflare the relay
+#      is a srv box's relay sshd, reached through cloudflared access ssh.
+#      Reads the protocol phase 1 recorded — not asked again, so it can't
+#      drift from what was actually checked/keyed.
 #
 # VNC vs RDP: Guacamole has no native X11-forwarding support, only VNC,
 # RDP, SSH, Telnet, and Kubernetes. VNC (x11vnc) attaches to the client's
@@ -67,21 +68,24 @@ usage() {
 Usage: bash client.sh --share --mode tailnet|cloudflare|self-host [--protocol vnc|rdp]
        bash client.sh --print-key [--protocol vnc|rdp]
        bash client.sh --set-password PASS
-       bash client.sh --vps-ssh-host HOST --vps-bind-host HOST --vps-user USER --port PORT [options]
+       bash client.sh [--mode cloudflare] --relay-host HOST --bind-host HOST \
+           --relay-user USER --port PORT [options]
 
 --share: turns on this desktop's remote-desktop server (GNOME Remote
 Desktop for rdp, x11vnc for vnc; whatever already listens on 3389/5900 is
 reused) and prints the add-host.sh command to run on the guac box. The
 mode picks the route: tailnet (guac connects straight to this device over
-Tailscale), self-host (a reverse tunnel to a relay VPS: prints the key
-too, then run the finalize command add-host.sh prints), cloudflare (not
-built yet). Without --protocol, picks rdp on Wayland and vnc on Xorg.
+Tailscale), self-host (a reverse tunnel to a relay VPS) or cloudflare (a
+reverse tunnel to the guac box's own relay sshd, through its cloudflared
+tunnel). For the last two it prints the key too; then run the finalize
+command add-host.sh prints. Without --protocol, picks rdp on Wayland and
+vnc on Xorg.
 
 --print-key: checks --protocol is usable here, generates (if needed) this
 client's keypair, records the protocol choice, and prints the public half
 — paste it into guac/add-host.sh's --pubkey (and --protocol, to match) on
-the guac-host, which assigns --port and --vps-user and prints the
---vps-ssh-host/--vps-bind-host to use here.
+the guac-host, which assigns --port and --relay-user and prints the
+--relay-host/--bind-host to use here.
 
 Once you have those, run again without --print-key to install that
 protocol's server and the reverse tunnel. The protocol itself isn't
@@ -94,18 +98,18 @@ one client.sh installed. To bring an already-running x11vnc (set up
 before this existed, or outside client.sh entirely) under the same
 --print-key-reprintable tracking, pass its actual current password here.
 
-Required:
-  --vps-ssh-host HOST   VPS's public IP/hostname — this client has no
-                        Tailscale, so this is the only address it can
-                        reach to make the SSH connection itself
-  --vps-bind-host HOST  VPS's Tailscale IP — the forwarded port's bind
-                        address, restricted server-side to this exact
-                        address (so only the guac-host, over the tailnet,
-                        can reach it)
-  --vps-user USER       This client's VPS account, host-NAME (from add-host.sh)
-  --port PORT           This client's assigned forwarded port (from add-host.sh)
+Required (all printed by add-host.sh; the --vps-* names still work):
+  --relay-host HOST     The relay's public IP or name, to SSH to — the
+                        VPS (self-host) or the box's ssh hostname
+                        (cloudflare)
+  --bind-host HOST      The address the forwarded port binds on the
+                        relay, the only one its account allows: the VPS's
+                        Tailscale IP, or guac's network gateway on the box
+  --relay-user USER     This client's relay account (host-NAME, relay-NAME)
+  --port PORT           This client's assigned forwarded port
 
 Optional:
+  --mode MODE           self-host (default) or cloudflare
   --protocol vnc|rdp   Only meaningful with --print-key (default: vnc)
   --vps-ssh-port N     VPS's SSH port (default: 22)
   --local-port N       Local server port (default: 5900 for vnc, 3389 for rdp)
@@ -130,6 +134,17 @@ session_type() {
 # Succeeds if something on this box listens on TCP port $1.
 listening() {
     grep -q ":$1 " <<< "$(ss -tln 2> /dev/null)"
+}
+
+# Succeeds if GDM logs this user in automatically at boot.
+auto_login() {
+    local conf
+    for conf in /etc/gdm3/custom.conf /etc/gdm/custom.conf; do
+        [[ -r "$conf" ]] || continue
+        grep -qiE '^\s*AutomaticLoginEnable\s*=\s*true' "$conf" || continue
+        grep -qE "^\s*AutomaticLogin\s*=\s*$(whoami)\s*$" "$conf" && return 0
+    done
+    return 1
 }
 
 # Installs x11vnc if missing and runs it as a service on $LOCAL_PORT.
@@ -201,6 +216,13 @@ start_gnome_rdp() {
     grdctl rdp enable
     systemctl --user enable --now gnome-remote-desktop.service
     print_info "GNOME Remote Desktop is sharing this desktop on port 3389"
+    # The RDP login is kept in the keyring, which only a typed password unlocks
+    if auto_login; then
+        print_warn "This desktop logs in automatically, so its keyring stays locked after"
+        print_warn "a reboot and RDP refuses every login until it is unlocked here."
+        print_hint "To fix: Passwords and Keys > right-click Login > Change Password,"
+        print_hint "enter the current one and leave the new one empty."
+    fi
 }
 
 
@@ -213,9 +235,9 @@ while [ $# -gt 0 ]; do
         --print-key) PRINT_KEY="1"; shift ;;
         --set-password) SET_PASSWORD="$2"; shift 2 ;;
         --protocol) PROTOCOL="$2"; PROTOCOL_GIVEN="1"; shift 2 ;;
-        --vps-ssh-host) VPS_SSH_HOST="$2"; shift 2 ;;
-        --vps-bind-host) VPS_BIND_HOST="$2"; shift 2 ;;
-        --vps-user) VPS_USER="$2"; shift 2 ;;
+        --relay-host|--vps-ssh-host) VPS_SSH_HOST="$2"; shift 2 ;;
+        --bind-host|--vps-bind-host) VPS_BIND_HOST="$2"; shift 2 ;;
+        --relay-user|--vps-user) VPS_USER="$2"; shift 2 ;;
         --vps-ssh-port) VPS_SSH_PORT="$2"; shift 2 ;;
         --port) PORT="$2"; shift 2 ;;
         --local-port) LOCAL_PORT="$2"; shift 2 ;;
@@ -246,8 +268,7 @@ fi
 
 if [[ -n "$SHARE" ]]; then
     case "$MODE" in
-        tailnet|self-host) ;;
-        cloudflare) print_error "--mode cloudflare is not built yet"; exit 1 ;;
+        tailnet|self-host|cloudflare) ;;
         *) print_error "--share needs --mode tailnet, cloudflare or self-host"; exit 1 ;;
     esac
     if [[ "$MODE" == "tailnet" ]] && ! tailscale ip -4 &> /dev/null; then
@@ -316,7 +337,7 @@ sudo bash guac/add-host.sh --mode tailnet --name $(hostname) \\
 CMD
         exit 0
     fi
-    # self-host: the key and the add-host.sh command come from --print-key
+    # self-host, cloudflare: the key and add-host.sh command come from --print-key
     PRINT_KEY="1"
     PROTOCOL_GIVEN="1"
 fi
@@ -357,10 +378,14 @@ if [ -n "$PRINT_KEY" ]; then
         EXTRA_FLAGS=" --rdp-user $RDP_USER --rdp-password $(cat "$RDP_PASSWORD_FILE")"
     fi
 
+    HINT=""
+    if [[ "${MODE:-self-host}" == "self-host" ]]; then
+        HINT=" (add --vps-host HOST where there is no srv/.env)"
+    fi
     cat << KEY
-On the guac box, run (add --vps-host HOST where there is no srv/.env):
+On the guac box, run$HINT:
 
-sudo bash guac/add-host.sh --mode self-host --name $(hostname) \\
+sudo bash guac/add-host.sh --mode ${MODE:-self-host} --name $(hostname) \\
     --pubkey "$(cat "$KEY_PATH.pub")" --protocol $PROTOCOL$EXTRA_FLAGS
 KEY
     exit 0
@@ -377,12 +402,27 @@ if [ -z "$LOCAL_PORT" ]; then
 fi
 
 if [ -z "$VPS_SSH_HOST" ] || [ -z "$VPS_BIND_HOST" ] || [ -z "$VPS_USER" ] || [ -z "$PORT" ]; then
-    print_error "--vps-ssh-host, --vps-bind-host, --vps-user, and --port are all required (run --print-key first if you haven't)"
-    usage
+    print_error "--relay-host, --bind-host, --relay-user and --port are all required"
+    print_hint "add-host.sh prints them, after --share or --print-key"
     exit 1
 fi
 
-if ! ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new -p "$VPS_SSH_PORT" -i "$KEY_PATH" \
+TUNNEL_UNIT="vps-$PROTOCOL-tunnel"
+PROXY=""
+case "${MODE:-self-host}" in
+    self-host) ;;
+    cloudflare)
+        TUNNEL_UNIT="cf-$PROTOCOL-tunnel"
+        command -v cloudflared &> /dev/null \
+            || sudo bash "$SERVER_ROOT/utils/sh/install-req.sh" cloudflared
+        PROXY="$(command -v cloudflared) access ssh --hostname %h"
+        ;;
+    *) print_error "--mode must be self-host or cloudflare here"; exit 1 ;;
+esac
+SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new)
+[[ -n "$PROXY" ]] && SSH_OPTS+=(-o "ProxyCommand=$PROXY")
+
+if ! ssh "${SSH_OPTS[@]}" -p "$VPS_SSH_PORT" -i "$KEY_PATH" \
     "$VPS_USER@$VPS_SSH_HOST" "echo ok" &> /dev/null; then
     print_error "$VPS_USER@$VPS_SSH_HOST doesn't accept this key yet. Run --print-key and give it to guac/add-host.sh first."
     exit 1
@@ -390,7 +430,6 @@ fi
 print_info "SSH to $VPS_USER@$VPS_SSH_HOST confirmed"
 
 readonly CURRENT_USER="$(whoami)"
-readonly TUNNEL_UNIT="vps-$PROTOCOL-tunnel"
 
 command -v autossh &> /dev/null || { sudo apt-get update; sudo apt-get install -y autossh; }
 
@@ -409,7 +448,7 @@ fi
 # No Requires= on the server unit: caused a systemd ordering cycle, and isn't needed.
 sudo tee "/etc/systemd/system/$TUNNEL_UNIT.service" > /dev/null << SERVICE
 [Unit]
-Description=Reverse $PROTOCOL tunnel to the VPS
+Description=Reverse $PROTOCOL tunnel to the guac relay
 After=network-online.target
 
 [Service]
@@ -417,7 +456,9 @@ ExecStart=/usr/bin/autossh -M 0 -N \
   -R $VPS_BIND_HOST:$PORT:127.0.0.1:$LOCAL_PORT \
   -p $VPS_SSH_PORT -i $KEY_PATH $VPS_USER@$VPS_SSH_HOST \
   -o "ExitOnForwardFailure=yes" -o "ServerAliveInterval=30" -o "ServerAliveCountMax=3" \
-  -o "StrictHostKeyChecking=accept-new"
+  -o "StrictHostKeyChecking=accept-new"$(
+    # %% is systemd's escape for the % that ssh expands to the host
+    [[ -n "$PROXY" ]] && printf ' -o "ProxyCommand=%s"' "${PROXY//%/%%}")
 Restart=always
 RestartSec=5
 User=$CURRENT_USER
@@ -429,4 +470,4 @@ SERVICE
 sudo systemctl daemon-reload
 sudo systemctl enable --now "$TUNNEL_UNIT"
 print_info "Done. Check with: sudo systemctl status $TUNNEL_UNIT"
-print_info "From the VPS: ss -tlnp | grep $PORT (should be bound to $VPS_BIND_HOST)"
+print_info "On the relay: ss -tln | grep $PORT (should be bound to $VPS_BIND_HOST)"

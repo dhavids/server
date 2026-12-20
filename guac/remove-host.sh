@@ -2,7 +2,8 @@
 # Run on the guac box to remove a client added by add-host.sh, with the
 # same --mode. tailnet: deletes its Guacamole connection. self-host: also
 # deletes its relay VPS account (vps/deprovision-host.sh, over ssh) and its
-# hosts.registry entry. cloudflare: not built yet. Doesn't touch the client
+# hosts.registry entry. cloudflare: also deletes its relay-NAME account on
+# this srv box and its hosts.registry entry. Doesn't touch the client
 # itself — turn its sharing and tunnel off there by hand.
 set -euo pipefail
 
@@ -31,8 +32,8 @@ usage() {
 Usage: sudo bash remove-host.sh --mode MODE --name NAME [options]
 
 Required:
-  --mode MODE       tailnet, self-host or cloudflare (not built yet), as
-                     given to add-host.sh; default self-host
+  --mode MODE       tailnet, self-host or cloudflare, as given to
+                     add-host.sh; default self-host
   --name NAME       Host label, as given to add-host.sh
 
 Optional (self-host):
@@ -89,7 +90,7 @@ require_root || { usage; exit 1; }
 case "$MODE" in
     self-host) require_guac_box || exit 1 ;;
     tailnet) srv_box_relay || require_user guac || exit 1 ;;
-    cloudflare) print_error "--mode cloudflare is not built yet"; exit 1 ;;
+    cloudflare) require_srv_box || exit 1 ;;
     *) print_error "--mode must be tailnet, self-host or cloudflare"; exit 1 ;;
 esac
 
@@ -107,6 +108,24 @@ if [[ "$MODE" == "tailnet" ]]; then
     delete_connection
     print_info "Done. '$NAME' removed. To stop sharing on the device:"
     print_info "grdctl rdp disable (GNOME), or sudo systemctl disable --now x11vnc"
+    exit 0
+fi
+
+if [[ "$MODE" == "cloudflare" ]]; then
+    if ! confirm "Remove '$NAME' (relay-$NAME and its Guacamole connection)?"; then
+        print_warn "Aborted"
+        exit 1
+    fi
+    delete_connection
+    if id "relay-$NAME" &> /dev/null; then
+        # A live tunnel keeps the account busy, and userdel refuses
+        pkill -u "relay-$NAME" && sleep 1
+        userdel -r "relay-$NAME"
+        print_info "Removed relay-$NAME"
+    fi
+    registry_remove "$NAME"
+    print_info "Done. '$NAME' removed. On the client, disable its tunnel:"
+    print_info "sudo systemctl disable --now cf-rdp-tunnel (or cf-vnc-tunnel)"
     exit 0
 fi
 

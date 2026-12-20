@@ -5,7 +5,10 @@
 # tailnet IP. self-host: allocates a unique forwarded port, provisions a
 # restricted account on the relay VPS (vps/provision-host.sh, over ssh) and
 # adds the connection through it; the client then needs the client.sh
-# command this prints. cloudflare: not built yet.
+# command this prints. cloudflare: on a srv box, makes a relay-NAME account
+# on its relay sshd (behind the tunnel's ssh hostname) that may only open
+# one reverse forward on guac's network gateway, and adds the connection
+# there; the client then needs the client.sh command this prints.
 set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,6 +16,7 @@ readonly SERVER_ROOT="$(dirname "$SCRIPT_DIR")"
 readonly ENV_FILE="$SCRIPT_DIR/.env"
 readonly REGISTRY_FILE="$SCRIPT_DIR/hosts.registry"
 readonly BASE_PORT="20001"
+readonly RELAY_GROUP="guac-relay"
 source "$SERVER_ROOT/utils/sh/print.sh"
 source "$SERVER_ROOT/utils/sh/guard.sh"
 source "$SERVER_ROOT/utils/sh/tailscale.sh"
@@ -39,17 +43,17 @@ usage() {
     cat << 'USAGE'
 Usage: sudo bash add-host.sh --mode tailnet --name NAME [options]
        sudo bash add-host.sh --mode self-host --name NAME --pubkey KEY [options]
+       sudo bash add-host.sh --mode cloudflare --name NAME --pubkey KEY [options]
 
 client.sh --share prints the exact command to run here.
 
 Required:
-  --mode MODE       tailnet, self-host or cloudflare (not built yet);
-                     default self-host
+  --mode MODE       tailnet, self-host or cloudflare; default self-host
   --name NAME       Host label (letters, digits, dashes/underscores only) —
                      shown as the Guacamole connection name. With tailnet,
                      also the device's exact tailnet name
-  --pubkey KEY      self-host only: the host's SSH public key — a file
-                     path, or its literal content
+  --pubkey KEY      self-host and cloudflare: the host's SSH public
+                     key — a file path, or its literal content
 
 Optional:
   --rdp-user USER       RDP login stored in the connection (rdp only)
@@ -124,10 +128,9 @@ SQL
 }
 
 
-# Adds NAME's connection straight to its tailnet IP, or updates it in place
-# (protocol, address, login), keeping the connection's id and permissions.
+# Finds NAME on the tailnet and adds its connection straight to that IP.
 add_tailnet_device() {
-    local ip port params
+    local ip port
 
     # The peer named exactly NAME, never one that only contains it
     ip="$(tailscale status --json | python3 -c '
@@ -146,16 +149,63 @@ sys.exit(1)' "$NAME")" || {
     [[ -z "$port" && "$PROTOCOL" == "rdp" ]] && port="3389"
     [[ -z "$port" ]] && port="5900"
 
-    if [ ! -f "$ENV_FILE" ]; then
-        print_error "$ENV_FILE not found — set guac up first"
-        exit 1
-    fi
-    source "$ENV_FILE"
     if ! docker compose -f "$SCRIPT_DIR/docker-compose.yml" --env-file "$ENV_FILE" \
         exec -T guacd nc -z -w 3 "$ip" "$port"; then
         print_error "guacd can't reach $NAME at $ip:$port — is its $PROTOCOL server on?"
         exit 1
     fi
+    upsert_connection "$ip" "$port"
+}
+
+# Adds a relay-NAME account on the srv box's relay sshd, allowed only to
+# bind PORT on guac's network gateway, and NAME's connection to that port.
+add_cloudflare_device() {
+    local user="relay-$NAME" guacd bind port home
+
+    if ! systemctl is-active --quiet sshd-relay; then
+        print_error "No relay sshd here — run: sudo bash srv/setup.sh \
+--only relay,tunnel"
+        exit 1
+    fi
+    # The gateway is this box's side of guac's network, so guacd reaches it
+    guacd="$(docker compose -f "$SCRIPT_DIR/docker-compose.yml" --env-file "$ENV_FILE" \
+        ps -q guacd)"
+    bind="$(docker inspect -f \
+        '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}' "$guacd")"
+    port="$(registry_port_for "$NAME" || next_free_port)"
+    registry_remove "$NAME"
+    echo "$NAME $port" >> "$REGISTRY_FILE"
+
+    getent group "$RELAY_GROUP" &> /dev/null || groupadd "$RELAY_GROUP"
+    if ! id "$user" &> /dev/null; then
+        # Not nologin: sshd runs the key's command= through the account's shell
+        useradd -m -s /bin/sh -G "$RELAY_GROUP" "$user"
+        print_info "Created $user"
+    fi
+    home="$(getent passwd "$user" | cut -d: -f6)"
+    mkdir -p "$home/.ssh"
+    # Not restrict: it turns forwarding off, which permitlisten can't undo
+    echo "command=\"/bin/true\",no-pty,no-X11-forwarding,no-agent-forwarding,\
+no-user-rc,permitlisten=\"$bind:$port\" $PUBKEY" > "$home/.ssh/authorized_keys"
+    chmod 700 "$home/.ssh"
+    chmod 600 "$home/.ssh/authorized_keys"
+    chown -R "$user:$user" "$home/.ssh"
+    print_info "$user may only bind $bind:$port"
+
+    upsert_connection "$bind" "$port"
+    cat << CMD
+
+On the client, run:
+
+bash guac/client.sh --mode cloudflare --relay-host $(srv_ssh_host) \\
+    --bind-host $bind --relay-user $user --port $port
+CMD
+}
+
+# Adds NAME's connection to HOST:PORT, or updates it in place (protocol,
+# address, login), keeping the connection's id and permissions.
+upsert_connection() {
+    local host="$1" port="$2" params
 
     params="('hostname', :'host'), ('port', :'port')"
     if [[ "$PROTOCOL" == "rdp" ]]; then
@@ -166,10 +216,10 @@ sys.exit(1)' "$NAME")" || {
         params+=", ('password', :'vncpass')"
     fi
 
-    print_info "Adding $NAME's $PROTOCOL connection -> $ip:$port"
+    print_info "Adding $NAME's $PROTOCOL connection -> $host:$port"
     docker compose -f "$SCRIPT_DIR/docker-compose.yml" --env-file "$ENV_FILE" \
         exec -T postgres psql -1 -q -v ON_ERROR_STOP=1 -U guacamole_user -d guacamole_db \
-        -v name="$NAME" -v protocol="$PROTOCOL" -v host="$ip" -v port="$port" \
+        -v name="$NAME" -v protocol="$PROTOCOL" -v host="$host" -v port="$port" \
         -v rdpuser="$RDP_USER" -v rdppass="$RDP_PASSWORD" \
         -v vncpass="$VNC_PASSWORD" << SQL
 INSERT INTO guacamole_connection (connection_name, protocol)
@@ -196,7 +246,7 @@ WHERE c.connection_name = :'name' AND c.parent_id IS NULL
   AND e.name = 'guacadmin' AND e.type = 'USER'
 ON CONFLICT DO NOTHING;
 SQL
-    print_info "Done. Guacamole connection '$NAME' -> $ip:$port ($PROTOCOL)."
+    print_info "Done. Guacamole connection '$NAME' -> $host:$port ($PROTOCOL)."
 }
 
 
@@ -225,7 +275,7 @@ require_root || { usage; exit 1; }
 case "$MODE" in
     self-host) require_guac_box || exit 1 ;;
     tailnet) srv_box_relay || require_user guac || exit 1 ;;
-    cloudflare) print_error "--mode cloudflare is not built yet"; exit 1 ;;
+    cloudflare) require_srv_box || exit 1 ;;
     *) print_error "--mode must be tailnet, self-host or cloudflare"; exit 1 ;;
 esac
 
@@ -234,8 +284,8 @@ if [ -z "$NAME" ]; then
     usage
     exit 1
 fi
-if [[ "$MODE" == "self-host" && -z "$PUBKEY" ]]; then
-    print_error "--pubkey is required with --mode self-host"
+if [[ "$MODE" != "tailnet" && -z "$PUBKEY" ]]; then
+    print_error "--pubkey is required with --mode $MODE"
     exit 1
 fi
 if [[ ! "$NAME" =~ ^[A-Za-z0-9_-]+$ ]]; then
@@ -255,12 +305,21 @@ if [[ -n "$RDP_USER$RDP_PASSWORD" && "$PROTOCOL" != "rdp" ]]; then
     exit 1
 fi
 
-if [[ "$MODE" == "tailnet" ]]; then
-    add_tailnet_device
-    exit 0
-fi
 if [ -f "$PUBKEY" ]; then
     PUBKEY="$(cat "$PUBKEY")"
+fi
+if [[ "$MODE" != "self-host" ]]; then
+    if [ ! -f "$ENV_FILE" ]; then
+        print_error "$ENV_FILE not found — set guac up first"
+        exit 1
+    fi
+    source "$ENV_FILE"
+    if [[ "$MODE" == "tailnet" ]]; then
+        add_tailnet_device
+    else
+        add_cloudflare_device
+    fi
+    exit 0
 fi
 
 if [ -z "$VPS_HOST" ] && [ -n "$VPS_ID" ]; then

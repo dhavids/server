@@ -14,10 +14,14 @@ readonly GUAC_DIR="$SERVER_ROOT/guac"
 readonly GUAC_ENV="$GUAC_DIR/.env"
 readonly GUAC_IMAGE="guacamole/guacamole:1.6.0"
 readonly FRONT_URL="http://127.0.0.1:8000"
+readonly RELAY_CONF="/etc/ssh/sshd_relay_config"
+readonly RELAY_GROUP="guac-relay"
+readonly RELAY_URL="ssh://127.0.0.1:2222"
 source "$SERVER_ROOT/utils/sh/print.sh"
 source "$SERVER_ROOT/utils/sh/guard.sh"
 
 PUBLIC_HOST=""
+SSH_HOST=""
 TUNNEL_NAME=""
 CF_PROTOCOL=""
 ONLY=""
@@ -50,9 +54,12 @@ Steps (run in this order):
   front    Collect each <target>/srv.caddy route, build the pointer page,
            start Caddy on 127.0.0.1:8000
   serve    Tailscale Serve: https://<box>.<tailnet>.ts.net -> the front
+  relay    A second sshd on 127.0.0.1:2222, keys only, for device relay
+           accounts (guac/add-host.sh --mode cloudflare)
   tunnel   This box's cloudflared tunnel: login once, create once, the
-           front's ingress fragment, DNS route for PUBLIC_HOST, service
-  boot     Enable docker, tailscaled and cloudflared at boot
+           ingress fragment and DNS routes for PUBLIC_HOST (the front) and
+           SSH_HOST (the relay sshd), service
+  boot     Enable docker, tailscaled, sshd-relay and cloudflared at boot
   verify   Check the pointer page and guac answer locally, print both URLs
 STEPS
 }
@@ -159,6 +166,46 @@ step_serve() {
     tailscale serve --bg --https=443 "$FRONT_URL"
 }
 
+# Device relays get their own sshd, so the tunnel's ssh hostname never
+# reaches the box's main sshd and its password logins
+step_relay() {
+    getent group "$RELAY_GROUP" &> /dev/null || groupadd "$RELAY_GROUP"
+    cat > "$RELAY_CONF" << CONF
+Port 2222
+ListenAddress 127.0.0.1
+HostKey /etc/ssh/ssh_host_ed25519_key
+PidFile /run/sshd-relay.pid
+AllowGroups $RELAY_GROUP
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM yes
+AllowTcpForwarding remote
+GatewayPorts clientspecified
+AllowAgentForwarding no
+X11Forwarding no
+PermitTTY no
+CONF
+    cat > /etc/systemd/system/sshd-relay.service << UNIT
+[Unit]
+Description=sshd for guac device relays, behind the tunnel's SSH_HOST
+After=network.target
+
+[Service]
+ExecStartPre=/bin/mkdir -p /run/sshd
+ExecStartPre=/usr/sbin/sshd -t -f $RELAY_CONF
+ExecStart=/usr/sbin/sshd -D -f $RELAY_CONF
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+    systemctl daemon-reload
+    systemctl enable sshd-relay &> /dev/null
+    systemctl restart sshd-relay
+    print_info "relay: sshd-relay listens on 127.0.0.1:2222 for $RELAY_GROUP"
+}
+
 step_tunnel() {
     local cf_env="$SERVER_ROOT/cloudflared/.env"
 
@@ -171,15 +218,18 @@ step_tunnel() {
     cat > "$SCRIPT_DIR/cloudflared.ingress.yml" << FRAGMENT
   - hostname: $PUBLIC_HOST
     service: $FRONT_URL
+  - hostname: $SSH_HOST
+    service: $RELAY_URL
 FRAGMENT
 
     bash "$SERVER_ROOT/cloudflared/start.sh"
     cloudflared tunnel route dns --overwrite-dns "$TUNNEL_NAME" "$PUBLIC_HOST"
+    cloudflared tunnel route dns --overwrite-dns "$TUNNEL_NAME" "$SSH_HOST"
 }
 
 step_boot() {
     local unit
-    for unit in docker tailscaled cloudflared; do
+    for unit in docker tailscaled sshd-relay cloudflared; do
         if ! systemctl cat "$unit" &> /dev/null; then
             print_warn "boot: no $unit unit yet — run its step first"
         elif systemctl is-enabled --quiet "$unit"; then
@@ -209,6 +259,7 @@ step_verify() {
         'import json, sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')"
     print_info "Tailnet: https://$ts_name/"
     print_info "Public:  https://$PUBLIC_HOST/"
+    print_info "Relay:   $SSH_HOST (devices, --mode cloudflare)"
 }
 
 
@@ -236,6 +287,7 @@ if [[ -z "$PUBLIC_HOST" ]]; then
     exit 1
 fi
 TUNNEL_NAME="${TUNNEL_NAME:-$(hostname)-tunnel}"
+SSH_HOST="${SSH_HOST:-ssh-$PUBLIC_HOST}"
 if ! tailscale ip -4 &> /dev/null; then
     print_error "Not on a tailnet — run utils/sh/tailscale-ssh.sh first"
     exit 1
@@ -248,6 +300,7 @@ should_run "docker" && step_docker
 should_run "guac"   && step_guac
 should_run "front"  && step_front
 should_run "serve"  && step_serve
+should_run "relay"  && step_relay
 should_run "tunnel" && step_tunnel
 should_run "boot"   && step_boot
 should_run "verify" && step_verify

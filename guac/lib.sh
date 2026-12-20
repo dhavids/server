@@ -72,3 +72,19 @@ require_guac_box() {
     fi
     require_user guac && require_hardened
 }
+
+# On a box set up by srv/setup.sh, succeeds; otherwise says cloudflare mode
+# needs one (its relay sshd and tunnel ssh hostname live there).
+require_srv_box() {
+    [[ -f "$SERVER_ROOT/srv/.env" ]] && return 0
+    print_error "--mode cloudflare runs on a srv box — set one up with srv/setup.sh"
+    return 1
+}
+
+# Prints the public name devices reach this srv box's relay sshd at.
+srv_ssh_host() {
+    (
+        source "$SERVER_ROOT/srv/.env"
+        echo "${SSH_HOST:-ssh-$PUBLIC_HOST}"
+    )
+}
