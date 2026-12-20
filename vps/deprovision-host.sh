@@ -58,5 +58,13 @@ if ! id "$USER_NAME" &> /dev/null; then
     exit 0
 fi
 
+# The key goes first, so the client's tunnel can't reconnect while its
+# open session is ended — userdel refuses an account still in use
+rm -f "$(getent passwd "$USER_NAME" | cut -d: -f6)/.ssh/authorized_keys"
+pkill -u "$USER_NAME" || true
+for _ in $(seq 1 10); do
+    pgrep -u "$USER_NAME" > /dev/null || break
+    sleep 1
+done
 userdel -r "$USER_NAME" 2> /dev/null || userdel "$USER_NAME"
 print_info "Removed $USER_NAME"

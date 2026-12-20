@@ -118,9 +118,15 @@ if [[ "$MODE" == "cloudflare" ]]; then
     fi
     delete_connection
     if id "relay-$NAME" &> /dev/null; then
-        # A live tunnel keeps the account busy, and userdel refuses
-        pkill -u "relay-$NAME" && sleep 1
-        userdel -r "relay-$NAME"
+        # The key goes first, so the client's tunnel can't reconnect while its
+        # open session is ended — userdel refuses an account still in use
+        rm -f "$(getent passwd "relay-$NAME" | cut -d: -f6)/.ssh/authorized_keys"
+        pkill -u "relay-$NAME" || true
+        for _ in $(seq 1 10); do
+            pgrep -u "relay-$NAME" > /dev/null || break
+            sleep 1
+        done
+        userdel -r "relay-$NAME" 2> /dev/null || userdel "relay-$NAME"
         print_info "Removed relay-$NAME"
     fi
     registry_remove "$NAME"
