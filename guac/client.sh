@@ -218,10 +218,11 @@ start_gnome_rdp() {
     print_info "GNOME Remote Desktop is sharing this desktop on port 3389"
     # The RDP login is kept in the keyring, which only a typed password unlocks
     if auto_login; then
-        print_warn "This desktop logs in automatically, so its keyring stays locked after"
-        print_warn "a reboot and RDP refuses every login until it is unlocked here."
-        print_hint "To fix: Passwords and Keys > right-click Login > Change Password,"
-        print_hint "enter the current one and leave the new one empty."
+        print_warn "This desktop logs in automatically: unless its default keyring"
+        print_warn "has a blank password, it stays locked after a reboot and RDP"
+        print_warn "refuses every login."
+        print_hint "To blank it: Passwords and Keys > right-click the default keyring >"
+        print_hint "Change Password, enter the current one, leave the new one empty."
     fi
 }
 
@@ -311,8 +312,14 @@ if [[ -n "$SHARE" ]]; then
         fi
     elif listening "$LOCAL_PORT"; then
         print_info "Port $LOCAL_PORT already serves VNC — reusing it"
-        if [[ -f "$VNC_PASSWORD_FILE" ]]; then
+        # Our password only fits an x11vnc started by client.sh (its -rfbauth)
+        x11vnc_args="$(ps -C x11vnc -o args= 2> /dev/null || true)"
+        if [[ -f "$VNC_PASSWORD_FILE" \
+            && "$x11vnc_args" == *"-rfbauth $VNC_AUTH_FILE"* ]]; then
             SHARE_FLAGS=" --vnc-password $(cat "$VNC_PASSWORD_FILE")"
+        else
+            print_warn "client.sh didn't start this VNC server — fill in its password"
+            SHARE_FLAGS=" --vnc-password <its password>"
         fi
     else
         [[ "$(session_type)" == "x11" ]] || {
@@ -359,7 +366,10 @@ if [ -n "$PRINT_KEY" ]; then
     echo "$PROTOCOL" > "$PROTOCOL_FILE"
 
     EXTRA_FLAGS=""
-    if [ "$PROTOCOL" = "vnc" ]; then
+    if [[ -n "$SHARE" ]]; then
+        # --share already found the login of the server it set up or reused
+        EXTRA_FLAGS="$SHARE_FLAGS"
+    elif [ "$PROTOCOL" = "vnc" ]; then
         if [ ! -f "$VNC_PASSWORD_FILE" ]; then
             if [ "$(session_type)" != "x11" ]; then
                 print_error "--protocol vnc needs a real X11 session (x11vnc can't capture Wayland/XWayland)."
