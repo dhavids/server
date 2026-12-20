@@ -218,7 +218,7 @@ print_connect() {
 
 # Detect
 
-# Returns 1 if tailscale is missing or not joined to a tailnet.
+# Returns 1 if tailscale is missing or not joined to a tailnet; exits if sshd -T fails.
 detect() {
     command -v tailscale &> /dev/null || return 1
     TS_IP="$(tailscale ip -4 2> /dev/null | head -n 1 || true)"
@@ -235,7 +235,12 @@ detect() {
         else
             SSH_UNIT="sshd"
         fi
-        SSHD_CONF="$(sshd_effective)"
+        # ssh.service creates /run/sshd on start; sshd -T fails without it
+        mkdir -p /run/sshd
+        SSHD_CONF="$(sshd_effective)" || {
+            print_error "sshd -T rejected the config — see its message above"
+            exit 1
+        }
     elif [[ "$PUBKEY_ONLY" == "1" ]]; then
         print_error "sshd is not installed — see utils/conf/openssh.conf"
         exit 1
