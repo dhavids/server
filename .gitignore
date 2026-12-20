@@ -1,7 +1,9 @@
 # Per-target local config — names the real domain, never committed.
 .env
-cloudflared.ingress.yml
+cloudflared.ingress*.yml
 hosts.registry
 
 # cloudflared's merged config and tunnel credentials — generated locally.
 cloudflared/runtime/
+srv/runtime/
+guac/initdb/

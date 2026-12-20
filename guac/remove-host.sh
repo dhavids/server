@@ -1,8 +1,9 @@
 #!/bin/bash
-# Run on the guac-host (as guac), to fully remove a client: deletes its
-# VPS account (over ssh, via vps/deprovision-host.sh), its Guacamole
-# connection, and its hosts.registry entry. Doesn't touch the client
-# itself — stop/disable its vps-rdp-tunnel systemd service there by hand.
+# Run on the guac box to remove a client added by add-host.sh, with the
+# same --mode. tailnet: deletes its Guacamole connection. self-host: also
+# deletes its relay VPS account (vps/deprovision-host.sh, over ssh) and its
+# hosts.registry entry. cloudflare: not built yet. Doesn't touch the client
+# itself — turn its sharing and tunnel off there by hand.
 set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -16,6 +17,7 @@ source "$SERVER_ROOT/utils/sh/tailscale.sh"
 source "$SERVER_ROOT/utils/sh/vps_ssh.sh"
 source "$SCRIPT_DIR/lib.sh"
 
+MODE="self-host"
 NAME=""
 VPS_HOST=""
 VPS_ID=""
@@ -26,12 +28,14 @@ ASSUME_YES="0"
 
 usage() {
     cat << 'USAGE'
-Usage: sudo bash remove-host.sh --name NAME [options]
+Usage: sudo bash remove-host.sh --mode MODE --name NAME [options]
 
 Required:
+  --mode MODE       tailnet, self-host or cloudflare (not built yet), as
+                     given to add-host.sh; default self-host
   --name NAME       Host label, as given to add-host.sh
 
-Optional:
+Optional (self-host):
   --vps-host HOST   VPS's Tailscale IP/hostname
   -i, --vps-id ID   VPS's <hostname-prefix>-<ip-suffix>, resolved via
                      'tailscale status' — alternative to --vps-host. If
@@ -51,10 +55,27 @@ confirm() {
 }
 
 
+# Deletes NAME's Guacamole connection; its parameters and permissions
+# cascade with it.
+delete_connection() {
+    if [ ! -f "$ENV_FILE" ]; then
+        print_warn "$ENV_FILE not found — skipping the Guacamole connection"
+        return
+    fi
+    print_info "Removing $NAME's Guacamole connection"
+    docker compose -f "$SCRIPT_DIR/docker-compose.yml" --env-file "$ENV_FILE" \
+        exec -T postgres psql -q -v ON_ERROR_STOP=1 -U guacamole_user -d guacamole_db \
+        -v name="$NAME" << 'SQL'
+DELETE FROM guacamole_connection WHERE connection_name = :'name';
+SQL
+}
+
+
 # Flag parsing
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --mode) MODE="$2"; shift 2 ;;
         --name) NAME="$2"; shift 2 ;;
         --vps-host) VPS_HOST="$2"; shift 2 ;;
         -i|--vps-id) VPS_ID="$2"; shift 2 ;;
@@ -65,13 +86,28 @@ while [ $# -gt 0 ]; do
 done
 
 require_root || { usage; exit 1; }
-require_user guac || exit 1
-require_hardened || exit 1
+case "$MODE" in
+    self-host) require_guac_box || exit 1 ;;
+    tailnet) srv_box_relay || require_user guac || exit 1 ;;
+    cloudflare) print_error "--mode cloudflare is not built yet"; exit 1 ;;
+    *) print_error "--mode must be tailnet, self-host or cloudflare"; exit 1 ;;
+esac
 
 if [ -z "$NAME" ]; then
     print_error "--name is required"
     usage
     exit 1
+fi
+
+if [[ "$MODE" == "tailnet" ]]; then
+    if ! confirm "Remove the Guacamole connection '$NAME'?"; then
+        print_warn "Aborted"
+        exit 1
+    fi
+    delete_connection
+    print_info "Done. '$NAME' removed. To stop sharing on the device:"
+    print_info "grdctl rdp disable (GNOME), or sudo systemctl disable --now x11vnc"
+    exit 0
 fi
 
 PORT="$(registry_port_for "$NAME" || true)"
@@ -101,19 +137,7 @@ print_info "Removing host-$NAME on $VPS_HOST via ssh"
 ssh -o StrictHostKeyChecking=accept-new -i "$VPS_SSH_KEY" "tunnel@$VPS_HOST" \
     "sudo bash ~/server/vps/deprovision-host.sh --name '$NAME'"
 
-if [ -f "$ENV_FILE" ]; then
-    source "$ENV_FILE"
-    print_info "Removing $NAME's Guacamole connection"
-    # guacamole_connection_parameter/_permission both FK connection_id
-    # ON DELETE CASCADE in Guacamole's own schema — one DELETE is enough.
-    PGPASSWORD="$POSTGRES_PASSWORD" docker compose -f "$SCRIPT_DIR/docker-compose.yml" --env-file "$ENV_FILE" \
-        exec -T postgres psql -v ON_ERROR_STOP=1 -U guacamole_user -d guacamole_db \
-        -v name="$NAME" << 'SQL'
-DELETE FROM guacamole_connection WHERE connection_name = :'name';
-SQL
-else
-    print_warn "$ENV_FILE not found — skipping the Guacamole connection, VPS account already removed"
-fi
-
+delete_connection
 registry_remove "$NAME"
-print_info "Done. '$NAME' removed. Disable its tunnel on the client: sudo systemctl disable --now vps-rdp-tunnel"
+print_info "Done. '$NAME' removed. On the client, disable its tunnel:"
+print_info "sudo systemctl disable --now vps-rdp-tunnel (or vps-vnc-tunnel)"

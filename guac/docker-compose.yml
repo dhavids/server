@@ -31,12 +31,11 @@ services:
       POSTGRESQL_DATABASE: guacamole_db
       POSTGRESQL_USER: guacamole_user
       POSTGRESQL_PASSWORD: ${POSTGRES_PASSWORD}
-    # Bound to the Tailscale IP specifically, not 127.0.0.1 (cloudflared
-    # reaching this runs on a different box, the VPS, over the tailnet) and
-    # not 0.0.0.0 (Docker's published ports bypass ufw via iptables, so an
-    # unscoped bind would be reachable from the host's public interface too).
+    # Bound to the Tailscale IP by default, for a cloudflared on another box
+    # (the VPS); GUAC_BIND=127.0.0.1 when a front proxy on this box reaches
+    # it. Never 0.0.0.0: Docker's published ports bypass ufw.
     ports:
-      - "${TAILSCALE_IP}:8080:8080"
+      - "${GUAC_BIND:-${TAILSCALE_IP}}:8080:8080"
 
 volumes:
   postgres-data:

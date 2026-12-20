@@ -49,3 +49,26 @@ remote_next_free_port() {
     done
     echo "$((max + 1))"
 }
+
+# On a box set up by srv/setup.sh, fills VPS_HOST and VPS_PUBLIC_HOST from
+# srv/.env (flags win) and succeeds; fails on any other guac-host.
+srv_box_relay() {
+    local env="$SERVER_ROOT/srv/.env" host public
+    [[ -f "$env" ]] || return 1
+    host="$(source "$env"; echo "${VPS_HOST:-}")"
+    public="$(source "$env"; echo "${VPS_PUBLIC_HOST:-}")"
+    VPS_HOST="${VPS_HOST:-$host}"
+    VPS_PUBLIC_HOST="${VPS_PUBLIC_HOST:-$public}"
+}
+
+# Applies the box's guards; on a srv box, also requires the relay be named.
+require_guac_box() {
+    if srv_box_relay; then
+        if [[ -z "$VPS_HOST" ]]; then
+            print_error "Set VPS_HOST in srv/.env (the relay's full tailnet name)"
+            return 1
+        fi
+        return 0
+    fi
+    require_user guac && require_hardened
+}

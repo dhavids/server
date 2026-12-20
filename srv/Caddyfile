@@ -1,0 +1,17 @@
+{
+	admin off
+	auto_https off
+}
+
+# cloudflared and Tailscale Serve terminate TLS and forward here
+:8000 {
+	bind 127.0.0.1
+
+	# One <target>.caddy per service, copied in by setup.sh's front step
+	import /srv/front/routes/*.caddy
+
+	handle {
+		root * /srv/front/www
+		file_server
+	}
+}

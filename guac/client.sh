@@ -42,6 +42,8 @@ readonly KEY_PATH="$HOME/.ssh/vps_tunnel_ed25519"
 readonly PROTOCOL_FILE="$HOME/.ssh/vps_tunnel_protocol"
 readonly VNC_PASSWORD_FILE="$HOME/.ssh/vps_tunnel_vnc_password"
 readonly VNC_AUTH_FILE="$HOME/.vnc/vps_tunnel_passwd"
+readonly RDP_PASSWORD_FILE="$HOME/.ssh/guac_rdp_password"
+readonly RDP_USER="guac"
 source "$SERVER_ROOT/utils/sh/print.sh"
 
 VPS_SSH_HOST=""
@@ -54,15 +56,26 @@ PROTOCOL="vnc"
 PROTOCOL_GIVEN=""
 PRINT_KEY=""
 SET_PASSWORD=""
+SHARE=""
+MODE=""
 
 
 # Usage
 
 usage() {
     cat << 'USAGE'
-Usage: bash client.sh --print-key [--protocol vnc|rdp]
+Usage: bash client.sh --share --mode tailnet|cloudflare|self-host [--protocol vnc|rdp]
+       bash client.sh --print-key [--protocol vnc|rdp]
        bash client.sh --set-password PASS
        bash client.sh --vps-ssh-host HOST --vps-bind-host HOST --vps-user USER --port PORT [options]
+
+--share: turns on this desktop's remote-desktop server (GNOME Remote
+Desktop for rdp, x11vnc for vnc; whatever already listens on 3389/5900 is
+reused) and prints the add-host.sh command to run on the guac box. The
+mode picks the route: tailnet (guac connects straight to this device over
+Tailscale), self-host (a reverse tunnel to a relay VPS: prints the key
+too, then run the finalize command add-host.sh prints), cloudflare (not
+built yet). Without --protocol, picks rdp on Wayland and vnc on Xorg.
 
 --print-key: checks --protocol is usable here, generates (if needed) this
 client's keypair, records the protocol choice, and prints the public half
@@ -101,10 +114,102 @@ USAGE
 }
 
 
+# Helpers
+
+# Prints this user's active graphical session type: wayland, x11 or nothing.
+session_type() {
+    local id type
+    for id in $(loginctl list-sessions --no-legend 2> /dev/null | awk '{print $1}'); do
+        [[ "$(loginctl show-session "$id" -p Name --value)" == "$(whoami)" ]] || continue
+        [[ "$(loginctl show-session "$id" -p Active --value)" == "yes" ]] || continue
+        type="$(loginctl show-session "$id" -p Type --value)"
+        case "$type" in wayland|x11) echo "$type"; return ;; esac
+    done
+}
+
+# Succeeds if something on this box listens on TCP port $1.
+listening() {
+    grep -q ":$1 " <<< "$(ss -tln 2> /dev/null)"
+}
+
+# Installs x11vnc if missing and runs it as a service on $LOCAL_PORT.
+start_x11vnc() {
+    if ! command -v x11vnc &> /dev/null; then
+        sudo apt-get update
+        sudo apt-get install -y x11vnc
+    fi
+    if [ ! -f "$VNC_PASSWORD_FILE" ]; then
+        openssl rand -hex 8 > "$VNC_PASSWORD_FILE"
+        chmod 600 "$VNC_PASSWORD_FILE"
+        print_info "No VNC password on record — generated one. Guacamole only gets it"
+        print_info "from add-host.sh --vnc-password $(cat "$VNC_PASSWORD_FILE")"
+    fi
+    mkdir -p "$(dirname "$VNC_AUTH_FILE")"
+    x11vnc -storepasswd "$(cat "$VNC_PASSWORD_FILE")" "$VNC_AUTH_FILE" &> /dev/null
+    # -noxdamage: XDAMAGE-based screen grabs crash (BadMatch) under some
+    # compositing window managers; x11vnc falls back to plain polling without it.
+    sudo tee /etc/systemd/system/x11vnc.service > /dev/null << SERVICE
+[Unit]
+Description=x11vnc, serving this user's live X session
+After=graphical.target
+
+[Service]
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=$HOME/.Xauthority
+ExecStart=/usr/bin/x11vnc -display :0 -auth $HOME/.Xauthority -rfbport $LOCAL_PORT \\
+    -forever -shared -noxdamage -rfbauth $VNC_AUTH_FILE
+Restart=always
+RestartSec=5
+User=$(whoami)
+
+[Install]
+WantedBy=multi-user.target
+SERVICE
+    sudo systemctl daemon-reload
+    sudo systemctl enable x11vnc
+    sudo systemctl restart x11vnc
+}
+
+# Turns on GNOME Remote Desktop's RDP sharing of this desktop, with a
+# self-signed certificate and the $RDP_USER login from $RDP_PASSWORD_FILE.
+start_gnome_rdp() {
+    local dir="$HOME/.local/share/gnome-remote-desktop"
+    export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+
+    mkdir -p "$dir"
+    if [[ ! -f "$dir/rdp-tls.key" ]]; then
+        openssl req -new -newkey rsa:4096 -days 3650 -nodes -x509 \
+            -subj "/CN=$(hostname)" -keyout "$dir/rdp-tls.key" -out "$dir/rdp-tls.crt" \
+            &> /dev/null
+    fi
+    # grdctl checks the pair as each half is set, so the first one complains
+    grdctl rdp set-tls-key "$dir/rdp-tls.key" &> /dev/null
+    grdctl rdp set-tls-cert "$dir/rdp-tls.crt" &> /dev/null
+
+    if [[ ! -f "$RDP_PASSWORD_FILE" ]]; then
+        openssl rand -hex 8 > "$RDP_PASSWORD_FILE"
+        chmod 600 "$RDP_PASSWORD_FILE"
+    fi
+    print_info "Saving the RDP login — if this screen asks to unlock the keyring, do so"
+    if ! timeout 120 grdctl rdp set-credentials "$RDP_USER" \
+        "$(cat "$RDP_PASSWORD_FILE")"; then
+        print_error "Couldn't save the RDP login (keyring locked?) — unlock it and re-run"
+        exit 1
+    fi
+    grdctl rdp disable-view-only
+    grdctl rdp enable
+    systemctl --user enable --now gnome-remote-desktop.service
+    print_info "GNOME Remote Desktop is sharing this desktop on port 3389"
+}
+
+
 # Flag parsing
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --share) SHARE="1"; shift ;;
+        --mode) MODE="$2"; shift 2 ;;
         --print-key) PRINT_KEY="1"; shift ;;
         --set-password) SET_PASSWORD="$2"; shift 2 ;;
         --protocol) PROTOCOL="$2"; PROTOCOL_GIVEN="1"; shift 2 ;;
@@ -139,6 +244,83 @@ if [ -n "$SET_PASSWORD" ]; then
     exit 0
 fi
 
+if [[ -n "$SHARE" ]]; then
+    case "$MODE" in
+        tailnet|self-host) ;;
+        cloudflare) print_error "--mode cloudflare is not built yet"; exit 1 ;;
+        *) print_error "--share needs --mode tailnet, cloudflare or self-host"; exit 1 ;;
+    esac
+    if [[ "$MODE" == "tailnet" ]] && ! tailscale ip -4 &> /dev/null; then
+        print_error "Not on a tailnet — install Tailscale, run 'sudo tailscale up' first"
+        exit 1
+    fi
+
+    # Without --protocol: whatever already listens wins, then the session decides
+    if [[ -z "$PROTOCOL_GIVEN" ]]; then
+        if listening 3389; then
+            PROTOCOL="rdp"
+        elif listening 5900; then
+            PROTOCOL="vnc"
+        elif [[ "$(session_type)" == "x11" ]]; then
+            PROTOCOL="vnc"
+        else
+            PROTOCOL="rdp"
+        fi
+    fi
+    if [[ "$PROTOCOL" == "vnc" ]]; then
+        LOCAL_PORT="${LOCAL_PORT:-5900}"
+    else
+        LOCAL_PORT="${LOCAL_PORT:-3389}"
+    fi
+
+    SHARE_FLAGS=""
+    if [[ "$PROTOCOL" == "rdp" ]]; then
+        # Another RDP server (xrdp, ...) is reused; GNOME Remote Desktop is (re)set
+        owner="$(ss -tlnp 2> /dev/null | grep ":$LOCAL_PORT " || true)"
+        if listening "$LOCAL_PORT" && [[ "$owner" != *gnome-remote* ]]; then
+            print_info "Port $LOCAL_PORT already serves RDP — reusing it"
+            SHARE_FLAGS=" --rdp-user <its user> --rdp-password <its password>"
+        else
+            command -v grdctl &> /dev/null || {
+                print_error "rdp needs GNOME Remote Desktop (gnome-remote-desktop)"
+                exit 1
+            }
+            start_gnome_rdp
+            SHARE_FLAGS=" --rdp-user $RDP_USER --rdp-password $(cat "$RDP_PASSWORD_FILE")"
+        fi
+    elif listening "$LOCAL_PORT"; then
+        print_info "Port $LOCAL_PORT already serves VNC — reusing it"
+        if [[ -f "$VNC_PASSWORD_FILE" ]]; then
+            SHARE_FLAGS=" --vnc-password $(cat "$VNC_PASSWORD_FILE")"
+        fi
+    else
+        [[ "$(session_type)" == "x11" ]] || {
+            print_error "vnc needs an Xorg session (x11vnc can't share Wayland) — use rdp"
+            exit 1
+        }
+        if [[ ! -f "$VNC_PASSWORD_FILE" ]]; then
+            openssl rand -hex 8 > "$VNC_PASSWORD_FILE"
+            chmod 600 "$VNC_PASSWORD_FILE"
+        fi
+        start_x11vnc
+        SHARE_FLAGS=" --vnc-password $(cat "$VNC_PASSWORD_FILE")"
+    fi
+
+    if [[ "$MODE" == "tailnet" ]]; then
+        cat << CMD
+
+On the guac box, run:
+
+sudo bash guac/add-host.sh --mode tailnet --name $(hostname) \\
+    --protocol $PROTOCOL$SHARE_FLAGS
+CMD
+        exit 0
+    fi
+    # self-host: the key and the add-host.sh command come from --print-key
+    PRINT_KEY="1"
+    PROTOCOL_GIVEN="1"
+fi
+
 command -v ssh-keygen &> /dev/null || { sudo apt-get update; sudo apt-get install -y openssh-client; }
 
 if [ -n "$PRINT_KEY" ]; then
@@ -158,9 +340,9 @@ if [ -n "$PRINT_KEY" ]; then
     EXTRA_FLAGS=""
     if [ "$PROTOCOL" = "vnc" ]; then
         if [ ! -f "$VNC_PASSWORD_FILE" ]; then
-            if [ "${XDG_SESSION_TYPE:-}" != "x11" ]; then
+            if [ "$(session_type)" != "x11" ]; then
                 print_error "--protocol vnc needs a real X11 session (x11vnc can't capture Wayland/XWayland)."
-                print_error "Current session type: ${XDG_SESSION_TYPE:-unknown}."
+                print_error "Current session type: $(session_type || true)."
                 print_error "Either switch this session to Xorg (log out, pick 'Ubuntu on Xorg' at the"
                 print_error "login screen, or set WaylandEnable=false in /etc/gdm3/custom.conf), or"
                 print_error "re-run with --protocol rdp instead."
@@ -171,12 +353,15 @@ if [ -n "$PRINT_KEY" ]; then
             print_info "Generated a VNC password at $VNC_PASSWORD_FILE"
         fi
         EXTRA_FLAGS=" --vnc-password $(cat "$VNC_PASSWORD_FILE")"
+    elif [[ -f "$RDP_PASSWORD_FILE" ]]; then
+        EXTRA_FLAGS=" --rdp-user $RDP_USER --rdp-password $(cat "$RDP_PASSWORD_FILE")"
     fi
 
     cat << KEY
-On the guac-host, run add-host.sh with --name and --vps-host filled in, plus these flags:
+On the guac box, run (add --vps-host HOST where there is no srv/.env):
 
---pubkey "$(cat "$KEY_PATH.pub")" --protocol $PROTOCOL$EXTRA_FLAGS
+sudo bash guac/add-host.sh --mode self-host --name $(hostname) \\
+    --pubkey "$(cat "$KEY_PATH.pub")" --protocol $PROTOCOL$EXTRA_FLAGS
 KEY
     exit 0
 fi
@@ -212,38 +397,10 @@ command -v autossh &> /dev/null || { sudo apt-get update; sudo apt-get install -
 # Already something on the target local port: reuse it, don't touch any
 # existing server/service — could be another tool's x11vnc/xrdp already
 # serving this same desktop, and overwriting its unit could restart it.
-if ss -tln 2> /dev/null | grep -q ":$LOCAL_PORT "; then
+if listening "$LOCAL_PORT"; then
     print_info "Something's already listening on 127.0.0.1:$LOCAL_PORT — reusing it, not installing/starting $PROTOCOL's server"
 elif [ "$PROTOCOL" = "vnc" ]; then
-    command -v x11vnc &> /dev/null || { sudo apt-get update; sudo apt-get install -y x11vnc; }
-    if [ ! -f "$VNC_PASSWORD_FILE" ]; then
-        openssl rand -hex 8 > "$VNC_PASSWORD_FILE"
-        chmod 600 "$VNC_PASSWORD_FILE"
-        print_info "No VNC password on record — generated one, but it won't match what Guacamole has unless you also re-run add-host.sh --vnc-password $(cat "$VNC_PASSWORD_FILE")"
-    fi
-    mkdir -p "$(dirname "$VNC_AUTH_FILE")"
-    x11vnc -storepasswd "$(cat "$VNC_PASSWORD_FILE")" "$VNC_AUTH_FILE" &> /dev/null
-    # -noxdamage: XDAMAGE-based screen grabs crash (BadMatch) under some
-    # compositing window managers; x11vnc falls back to plain polling without it.
-    sudo tee /etc/systemd/system/x11vnc.service > /dev/null << SERVICE
-[Unit]
-Description=x11vnc, serving this user's live X session
-After=graphical.target
-
-[Service]
-Environment=DISPLAY=:0
-Environment=XAUTHORITY=$HOME/.Xauthority
-ExecStart=/usr/bin/x11vnc -display :0 -auth $HOME/.Xauthority -rfbport $LOCAL_PORT -forever -shared -noxdamage -rfbauth $VNC_AUTH_FILE
-Restart=always
-RestartSec=5
-User=$CURRENT_USER
-
-[Install]
-WantedBy=multi-user.target
-SERVICE
-    sudo systemctl daemon-reload
-    sudo systemctl enable x11vnc
-    sudo systemctl restart x11vnc
+    start_x11vnc
 else
     command -v xrdp &> /dev/null || { sudo apt-get update; sudo apt-get install -y xrdp; }
     sudo systemctl enable --now xrdp

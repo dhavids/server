@@ -1,9 +1,11 @@
 #!/bin/bash
-# Run on the guac-host (as guac), once per client: allocates it a unique
-# forwarded port, provisions a restricted account for it on the VPS (over
-# ssh, via vps/provision-host.sh), and adds its connection to Guacamole
-# (--protocol must match what client.sh --print-key decided). The client
-# itself still needs client.sh run on it, with the port this prints.
+# Run on the guac box, once per client, with the command client.sh --share
+# prints. --mode picks the route. tailnet: finds the device on the tailnet
+# by its exact name and adds (or updates) a connection straight to its
+# tailnet IP. self-host: allocates a unique forwarded port, provisions a
+# restricted account on the relay VPS (vps/provision-host.sh, over ssh) and
+# adds the connection through it; the client then needs the client.sh
+# command this prints. cloudflare: not built yet.
 set -euo pipefail
 
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -17,8 +19,11 @@ source "$SERVER_ROOT/utils/sh/tailscale.sh"
 source "$SERVER_ROOT/utils/sh/vps_ssh.sh"
 source "$SCRIPT_DIR/lib.sh"
 
+MODE="self-host"
 NAME=""
 PUBKEY=""
+RDP_USER=""
+RDP_PASSWORD=""
 PROTOCOL="vnc"
 VNC_PASSWORD=""
 VPS_HOST=""
@@ -32,15 +37,23 @@ PORT_OVERRIDE=""
 
 usage() {
     cat << 'USAGE'
-Usage: sudo bash add-host.sh --name NAME --pubkey KEY [options]
+Usage: sudo bash add-host.sh --mode tailnet --name NAME [options]
+       sudo bash add-host.sh --mode self-host --name NAME --pubkey KEY [options]
+
+client.sh --share prints the exact command to run here.
 
 Required:
+  --mode MODE       tailnet, self-host or cloudflare (not built yet);
+                     default self-host
   --name NAME       Host label (letters, digits, dashes/underscores only) —
-                     shown as the Guacamole connection name
-  --pubkey KEY      The host's SSH public key — a file path, or its literal
-                     content (print it with client.sh's --print-key)
+                     shown as the Guacamole connection name. With tailnet,
+                     also the device's exact tailnet name
+  --pubkey KEY      self-host only: the host's SSH public key — a file
+                     path, or its literal content
 
 Optional:
+  --rdp-user USER       RDP login stored in the connection (rdp only)
+  --rdp-password PASS   RDP password stored in the connection (rdp only)
   --protocol vnc|rdp    Must match what client.sh --print-key decided
                          (default: vnc)
   --vnc-password PASS   Sets/updates this VNC host's Guacamole password
@@ -48,7 +61,8 @@ Optional:
                          here; vnc only)
   --vps-host HOST       VPS's Tailscale IP/hostname — reached from here,
                          and the bind address the host's forwarded port
-                         gets restricted to (so only the guac-host can reach it)
+                         gets restricted to (so only the guac-host can reach it).
+                         On a srv box, defaults to VPS_HOST in srv/.env
   -i, --vps-id ID       VPS's <hostname-prefix>-<ip-suffix>, resolved via
                          'tailscale status' — alternative to --vps-host. If
                          neither is given, auto-resolves to the one tailnet
@@ -60,7 +74,9 @@ Optional:
   -f, --force           Rotate NAME's VPS key even if this guac-host
                          already has its Guacamole connection (does not
                          duplicate the connection)
-  --port PORT           Pin the forwarded port instead of auto-assigning —
+  --port PORT           tailnet: the device's port (default 3389 rdp, 5900
+                         vnc). self-host: pin the forwarded port instead of
+                         auto-assigning —
                          for registering the same already-provisioned NAME
                          on a second, independent guac-host, pointed at the
                          same VPS account/port the first one already uses
@@ -73,7 +89,8 @@ print_finalize_cmd() {
     cat << CMD
 On the client, run:
 
-bash guac/client.sh --vps-ssh-host $VPS_PUBLIC_HOST --vps-bind-host $VPS_HOST --vps-user host-$NAME --port $PORT
+bash guac/client.sh --vps-ssh-host $VPS_PUBLIC_HOST --vps-bind-host $VPS_BIND_HOST \
+    --vps-user host-$NAME --port $PORT
 CMD
 }
 
@@ -107,11 +124,90 @@ SQL
 }
 
 
+# Adds NAME's connection straight to its tailnet IP, or updates it in place
+# (protocol, address, login), keeping the connection's id and permissions.
+add_tailnet_device() {
+    local ip port params
+
+    # The peer named exactly NAME, never one that only contains it
+    ip="$(tailscale status --json | python3 -c '
+import json, sys
+name = sys.argv[1].lower()
+for peer in (json.load(sys.stdin).get("Peer") or {}).values():
+    label = peer.get("DNSName", "").split(".")[0].lower()
+    if name in (peer.get("HostName", "").lower(), label):
+        print(next(ip for ip in peer["TailscaleIPs"] if "." in ip))
+        sys.exit(0)
+sys.exit(1)' "$NAME")" || {
+        print_error "No tailnet device named exactly '$NAME' — check 'tailscale status'"
+        exit 1
+    }
+    port="${PORT_OVERRIDE:-}"
+    [[ -z "$port" && "$PROTOCOL" == "rdp" ]] && port="3389"
+    [[ -z "$port" ]] && port="5900"
+
+    if [ ! -f "$ENV_FILE" ]; then
+        print_error "$ENV_FILE not found — set guac up first"
+        exit 1
+    fi
+    source "$ENV_FILE"
+    if ! docker compose -f "$SCRIPT_DIR/docker-compose.yml" --env-file "$ENV_FILE" \
+        exec -T guacd nc -z -w 3 "$ip" "$port"; then
+        print_error "guacd can't reach $NAME at $ip:$port — is its $PROTOCOL server on?"
+        exit 1
+    fi
+
+    params="('hostname', :'host'), ('port', :'port')"
+    if [[ "$PROTOCOL" == "rdp" ]]; then
+        params+=", ('security', 'any'), ('ignore-cert', 'true')"
+        [[ -n "$RDP_USER" ]] && params+=", ('username', :'rdpuser')"
+        [[ -n "$RDP_PASSWORD" ]] && params+=", ('password', :'rdppass')"
+    elif [[ -n "$VNC_PASSWORD" ]]; then
+        params+=", ('password', :'vncpass')"
+    fi
+
+    print_info "Adding $NAME's $PROTOCOL connection -> $ip:$port"
+    docker compose -f "$SCRIPT_DIR/docker-compose.yml" --env-file "$ENV_FILE" \
+        exec -T postgres psql -1 -q -v ON_ERROR_STOP=1 -U guacamole_user -d guacamole_db \
+        -v name="$NAME" -v protocol="$PROTOCOL" -v host="$ip" -v port="$port" \
+        -v rdpuser="$RDP_USER" -v rdppass="$RDP_PASSWORD" \
+        -v vncpass="$VNC_PASSWORD" << SQL
+INSERT INTO guacamole_connection (connection_name, protocol)
+SELECT :'name', :'protocol'
+WHERE NOT EXISTS (
+    SELECT 1 FROM guacamole_connection
+    WHERE connection_name = :'name' AND parent_id IS NULL
+);
+UPDATE guacamole_connection SET protocol = :'protocol'
+WHERE connection_name = :'name' AND parent_id IS NULL;
+DELETE FROM guacamole_connection_parameter WHERE connection_id = (
+    SELECT connection_id FROM guacamole_connection
+    WHERE connection_name = :'name' AND parent_id IS NULL
+);
+INSERT INTO guacamole_connection_parameter
+    (connection_id, parameter_name, parameter_value)
+SELECT c.connection_id, p.name, p.value
+FROM guacamole_connection c, (VALUES $params) AS p(name, value)
+WHERE c.connection_name = :'name' AND c.parent_id IS NULL;
+INSERT INTO guacamole_connection_permission (entity_id, connection_id, permission)
+SELECT e.entity_id, c.connection_id, 'READ'
+FROM guacamole_connection c, guacamole_entity e
+WHERE c.connection_name = :'name' AND c.parent_id IS NULL
+  AND e.name = 'guacadmin' AND e.type = 'USER'
+ON CONFLICT DO NOTHING;
+SQL
+    print_info "Done. Guacamole connection '$NAME' -> $ip:$port ($PROTOCOL)."
+}
+
+
 # Flag parsing
 
 while [ $# -gt 0 ]; do
     case "$1" in
+        --mode) MODE="$2"; shift 2 ;;
         --name) NAME="$2"; shift 2 ;;
+        --rdp-user) RDP_USER="$2"; shift 2 ;;
+        --rdp-password) RDP_PASSWORD="$2"; shift 2 ;;
         --pubkey) PUBKEY="$2"; shift 2 ;;
         --protocol) PROTOCOL="$2"; shift 2 ;;
         --vnc-password) VNC_PASSWORD="$2"; shift 2 ;;
@@ -126,12 +222,20 @@ while [ $# -gt 0 ]; do
 done
 
 require_root || { usage; exit 1; }
-require_user guac || exit 1
-require_hardened || exit 1
+case "$MODE" in
+    self-host) require_guac_box || exit 1 ;;
+    tailnet) srv_box_relay || require_user guac || exit 1 ;;
+    cloudflare) print_error "--mode cloudflare is not built yet"; exit 1 ;;
+    *) print_error "--mode must be tailnet, self-host or cloudflare"; exit 1 ;;
+esac
 
-if [ -z "$NAME" ] || [ -z "$PUBKEY" ]; then
-    print_error "--name and --pubkey are required"
+if [ -z "$NAME" ]; then
+    print_error "--name is required"
     usage
+    exit 1
+fi
+if [[ "$MODE" == "self-host" && -z "$PUBKEY" ]]; then
+    print_error "--pubkey is required with --mode self-host"
     exit 1
 fi
 if [[ ! "$NAME" =~ ^[A-Za-z0-9_-]+$ ]]; then
@@ -146,6 +250,15 @@ if [ -n "$VNC_PASSWORD" ] && [ "$PROTOCOL" != "vnc" ]; then
     print_error "--vnc-password only applies to --protocol vnc"
     exit 1
 fi
+if [[ -n "$RDP_USER$RDP_PASSWORD" && "$PROTOCOL" != "rdp" ]]; then
+    print_error "--rdp-user/--rdp-password only apply to --protocol rdp"
+    exit 1
+fi
+
+if [[ "$MODE" == "tailnet" ]]; then
+    add_tailnet_device
+    exit 0
+fi
 if [ -f "$PUBKEY" ]; then
     PUBKEY="$(cat "$PUBKEY")"
 fi
@@ -157,6 +270,12 @@ fi
 if [ -z "$VPS_HOST" ]; then
     VPS_HOST="$(resolve_tailscale_peer vps)" || exit 1
     print_info "No --vps-host/--vps-id given — auto-resolved to the one tailnet peer matching 'vps': $VPS_HOST"
+fi
+
+# The client's -R bind and the VPS's permitlisten need the IP; guac keeps a name
+VPS_BIND_HOST="$VPS_HOST"
+if [[ ! "$VPS_HOST" =~ ^[0-9.]+$ ]]; then
+    VPS_BIND_HOST="$(tailscale ip -4 "$VPS_HOST")" || exit 1
 fi
 
 ensure_vps_ssh_access "$VPS_HOST" || exit 1
@@ -233,6 +352,8 @@ fi
 print_info "Adding $NAME's $PROTOCOL connection to Guacamole"
 if [ "$PROTOCOL" = "rdp" ]; then
     EXTRA_PARAMS="('security', 'any'), ('ignore-cert', 'true')"
+    [[ -n "$RDP_USER" ]] && EXTRA_PARAMS+=", ('username', :'rdpuser')"
+    [[ -n "$RDP_PASSWORD" ]] && EXTRA_PARAMS+=", ('password', :'rdppass')"
 elif [ -n "$VNC_PASSWORD" ]; then
     EXTRA_PARAMS="('password', :'vncpass')"
 else
@@ -240,7 +361,8 @@ else
 fi
 PGPASSWORD="$POSTGRES_PASSWORD" docker compose -f "$SCRIPT_DIR/docker-compose.yml" --env-file "$ENV_FILE" \
     exec -T postgres psql -v ON_ERROR_STOP=1 -U guacamole_user -d guacamole_db \
-    -v name="$NAME" -v host="$VPS_HOST" -v port="$PORT" -v protocol="$PROTOCOL" -v vncpass="$VNC_PASSWORD" << SQL
+    -v name="$NAME" -v host="$VPS_HOST" -v port="$PORT" -v protocol="$PROTOCOL" \
+    -v vncpass="$VNC_PASSWORD" -v rdpuser="$RDP_USER" -v rdppass="$RDP_PASSWORD" << SQL
 WITH new_conn AS (
     INSERT INTO guacamole_connection (connection_name, protocol)
     VALUES (:'name', :'protocol')
