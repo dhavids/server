@@ -422,7 +422,13 @@ PROXY=""
 case "${MODE:-self-host}" in
     self-host) ;;
     cloudflare)
-        TUNNEL_UNIT="cf-$PROTOCOL-tunnel"
+        # One tunnel per box, so a device can be on more than one guac box
+        TUNNEL_UNIT="cf-$PROTOCOL-tunnel-${VPS_SSH_HOST%%.*}"
+        # A tunnel set up before that keeps its name, rather than doubling up
+        old_unit="/etc/systemd/system/cf-$PROTOCOL-tunnel.service"
+        if grep -qsF "@$VPS_SSH_HOST " "$old_unit"; then
+            TUNNEL_UNIT="cf-$PROTOCOL-tunnel"
+        fi
         command -v cloudflared &> /dev/null \
             || sudo bash "$SERVER_ROOT/utils/sh/install-req.sh" cloudflared
         PROXY="$(command -v cloudflared) access ssh --hostname %h"
@@ -458,7 +464,7 @@ fi
 # No Requires= on the server unit: caused a systemd ordering cycle, and isn't needed.
 sudo tee "/etc/systemd/system/$TUNNEL_UNIT.service" > /dev/null << SERVICE
 [Unit]
-Description=Reverse $PROTOCOL tunnel to the guac relay
+Description=Reverse $PROTOCOL tunnel to the guac relay at $VPS_SSH_HOST
 After=network-online.target
 
 [Service]

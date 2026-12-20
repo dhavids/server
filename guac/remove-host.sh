@@ -125,7 +125,8 @@ if [[ "$MODE" == "cloudflare" ]]; then
     fi
     registry_remove "$NAME"
     print_info "Done. '$NAME' removed. On the client, disable its tunnel:"
-    print_info "sudo systemctl disable --now cf-rdp-tunnel (or cf-vnc-tunnel)"
+    unit="cf-<rdp|vnc>-tunnel-$(srv_ssh_host | cut -d. -f1)"
+    print_info "sudo systemctl disable --now $unit"
     exit 0
 fi
 

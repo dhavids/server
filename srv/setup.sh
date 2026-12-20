@@ -17,6 +17,8 @@ readonly FRONT_URL="http://127.0.0.1:8000"
 readonly RELAY_CONF="/etc/ssh/sshd_relay_config"
 readonly RELAY_GROUP="guac-relay"
 readonly RELAY_URL="ssh://127.0.0.1:2222"
+# Ports guac/add-host.sh hands out to devices, from its BASE_PORT
+readonly RELAY_PORTS="20001:20999"
 source "$SERVER_ROOT/utils/sh/print.sh"
 source "$SERVER_ROOT/utils/sh/guard.sh"
 
@@ -204,6 +206,21 @@ UNIT
     systemctl enable sshd-relay &> /dev/null
     systemctl restart sshd-relay
     print_info "relay: sshd-relay listens on 127.0.0.1:2222 for $RELAY_GROUP"
+
+    # guacd reaches the devices' forwards on its network's gateway, which an
+    # active ufw drops like any other incoming traffic
+    if [[ "$(ufw status 2> /dev/null || true)" == "Status: active"* ]]; then
+        local guacd network subnet gateway
+        guacd="$(docker compose -f "$GUAC_DIR/docker-compose.yml" --env-file "$GUAC_ENV" \
+            ps -q guacd)"
+        network="$(docker inspect -f \
+            '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{end}}' "$guacd")"
+        read -r subnet gateway <<< "$(docker network inspect -f \
+            '{{range .IPAM.Config}}{{.Subnet}} {{.Gateway}}{{end}}' "$network")"
+        ufw allow proto tcp from "$subnet" to "$gateway" port "$RELAY_PORTS" \
+            comment "guacd to device relays" > /dev/null
+        print_info "relay: ufw lets $subnet reach $gateway:$RELAY_PORTS"
+    fi
 }
 
 step_tunnel() {
@@ -260,6 +277,12 @@ step_verify() {
     print_info "Tailnet: https://$ts_name/"
     print_info "Public:  https://$PUBLIC_HOST/"
     print_info "Relay:   $SSH_HOST (devices, --mode cloudflare)"
+    code="$(curl -s -o /dev/null -w '%{http_code}' \
+        -d 'username=guacadmin&password=guacadmin' \
+        "$FRONT_URL/guacamole/api/tokens" || true)"
+    if [[ "$code" == "200" ]]; then
+        print_warn "verify: guacadmin/guacadmin still logs in — change it straight away"
+    fi
 }
 
 
@@ -305,4 +328,4 @@ should_run "tunnel" && step_tunnel
 should_run "boot"   && step_boot
 should_run "verify" && step_verify
 
-print_info "Done. First login is guacadmin/guacadmin — replace it straight away."
+print_info "Done."
